@@ -90,11 +90,21 @@ pub async fn git_branch_ahead_count(
     base: String,
     compare: String,
 ) -> AppResult<u32> {
-    validate_ref(&base)?;
-    validate_ref(&compare)?;
-    let (base, compare) = local_branch_revs(&repo_path, &base, &compare).await;
+    branch_ahead_count_core(&repo_path, &base, &compare).await
+}
+
+/// Count of `base..compare` with each side resolved as a LOCAL BRANCH first —
+/// the shared core of [`git_branch_ahead_count`] and the MCP create guard.
+pub(crate) async fn branch_ahead_count_core(
+    repo_path: &str,
+    base: &str,
+    compare: &str,
+) -> AppResult<u32> {
+    validate_ref(base)?;
+    validate_ref(compare)?;
+    let (base, compare) = local_branch_revs(repo_path, base, compare).await;
     let out = run_git(
-        Some(&repo_path),
+        Some(repo_path),
         &["rev-list", "--count", &format!("{base}..{compare}")],
         DEFAULT_TIMEOUT,
     )
@@ -122,6 +132,9 @@ pub async fn git_branch_diff_files(
         Some(&repo_path),
         &[
             "diff",
+            "--no-ext-diff",
+            "--raw",
+            "--no-abbrev",
             "--numstat",
             "-z",
             &format!("{base}...{compare}"),
@@ -129,7 +142,7 @@ pub async fn git_branch_diff_files(
         DEFAULT_TIMEOUT,
     )
     .await?;
-    Ok(parse_numstat_z(&out.stdout_lossy()))
+    Ok(crate::git::diff::parse_raw_numstat_z(&out.stdout_lossy()))
 }
 
 /// Both refs resolved to SHAs in ONE spawn, so the AI-ignore filter's two passes
@@ -228,6 +241,7 @@ pub async fn git_branch_file_diff(
     base: String,
     compare: String,
     file_path: String,
+    ignore_whitespace: Option<bool>,
 ) -> AppResult<FileDiff> {
     validate_ref(&base)?;
     validate_ref(&compare)?;
@@ -238,7 +252,10 @@ pub async fn git_branch_file_diff(
     let out = crate::git::diff::diff_with_rename_pairing(
         &repo_path,
         &file_path,
-        &["diff", "--no-ext-diff", "--no-color", &range],
+        &crate::git::diff::with_ignore_whitespace(
+            &["diff", "--no-ext-diff", "--no-color", &range],
+            ignore_whitespace,
+        ),
         &["diff", "--no-ext-diff", "--name-status", "-z", &range],
     )
     .await?;
@@ -407,7 +424,9 @@ pub async fn git_diff_between_refs(
 ///
 /// Names are read in full and stripped of exactly `refs/heads/`: the short form
 /// turns into `heads/<name>` for a branch shadowed by a same-named tag, which would
-/// drop it from the map.
+/// drop it from the map. A failed read is an error, never an empty map: absence means
+/// git listed the refs and the name wasn't among them. A broken loose ref reads as
+/// absent too, since git only warns about it and exits 0.
 #[tauri::command]
 pub async fn git_branch_tips(
     repo_path: String,
@@ -415,7 +434,7 @@ pub async fn git_branch_tips(
 ) -> AppResult<std::collections::HashMap<String, String>> {
     let wanted: std::collections::HashSet<&str> =
         branches.iter().map(String::as_str).collect();
-    let out = run_git_raw(
+    let out = run_git(
         Some(&repo_path),
         &[
             "for-each-ref",
@@ -1230,9 +1249,10 @@ fn is_unknown_option(stderr: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::git::runner::TEST_GIT_HANG_GUARD;
 
     async fn run(repo: &str, args: &[&str]) -> String {
-        run_git_raw(Some(repo), args, DEFAULT_TIMEOUT)
+        run_git_raw(Some(repo), args, TEST_GIT_HANG_GUARD)
             .await
             .unwrap()
             .stdout_lossy()
@@ -1300,6 +1320,32 @@ mod tests {
         assert_eq!(tips.get("pr-head"), Some(&tip), "{tips:?}");
     }
 
+    /// A read git refused is an error, never an empty map that reads as "every branch
+    /// absent".
+    #[tokio::test]
+    async fn branch_tips_errs_outside_a_repository() {
+        let (_base, repo) = seed_repo("tips-broken").await;
+        let root = std::path::Path::new(&repo);
+        std::fs::rename(root.join(".git"), root.join("git-moved")).unwrap();
+        let result = git_branch_tips(repo.clone(), vec!["main".into()]).await;
+        assert!(
+            matches!(&result, Err(AppError::Git { code: 128, stderr })
+                if stderr.contains("not a git repository")),
+            "{result:?}"
+        );
+    }
+
+    /// A repository with no branches yet answers an empty map: git listed the refs
+    /// and found none.
+    #[tokio::test]
+    async fn branch_tips_answers_an_empty_map_for_a_repository_without_branches() {
+        let (_base, repo) = seed_repo("tips-unborn").await;
+        let tips = git_branch_tips(repo, vec!["main".into(), "master".into()])
+            .await
+            .expect("read tips");
+        assert!(tips.is_empty(), "{tips:?}");
+    }
+
     /// The Compare surfaces read the BRANCH a row names, never a same-named tag: the
     /// fixture's `feature` forks off `base` with one commit, while a TAG `feature`
     /// sits on base's own tip, so a bare name compares base against itself.
@@ -1342,7 +1388,7 @@ mod tests {
         let diff = git_branch_diff(repo.clone(), b.clone(), f.clone(), None, None)
             .await
             .unwrap();
-        let file = git_branch_file_diff(repo.clone(), b.clone(), f.clone(), "f.txt".into())
+        let file = git_branch_file_diff(repo.clone(), b.clone(), f.clone(), "f.txt".into(), None)
             .await
             .unwrap();
         let sides = git_merge_base(repo.clone(), b.clone(), f.clone())
@@ -1366,7 +1412,7 @@ mod tests {
         let show = |rev: &str| {
             let (repo, spec) = (repo.clone(), format!("{rev}:f.txt"));
             async move {
-                run_git_raw(Some(&repo), &["show", &spec], DEFAULT_TIMEOUT)
+                run_git_raw(Some(&repo), &["show", &spec], TEST_GIT_HANG_GUARD)
                     .await
                     .unwrap()
                     .code
@@ -1816,6 +1862,7 @@ mod tests {
                 base_sha.clone(),
                 "HEAD".into(),
                 path.to_string(),
+                None,
             )
             .await
             .unwrap();
@@ -2272,9 +2319,13 @@ mod tests {
             .unwrap();
 
         assert!(std::path::Path::new(&path).exists(), "the directory survives");
-        let git_dir = run_git_raw(Some(&path), &["rev-parse", "--git-dir"], DEFAULT_TIMEOUT)
-            .await
-            .unwrap();
+        let git_dir = run_git_raw(
+            Some(&path),
+            &["rev-parse", "--git-dir"],
+            TEST_GIT_HANG_GUARD,
+        )
+        .await
+        .unwrap();
         assert_eq!(git_dir.code, 0, "it is still a worktree: {}", git_dir.stderr);
         assert!(
             is_registered_worktree(&repo, &path).await,

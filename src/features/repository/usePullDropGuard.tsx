@@ -1,3 +1,4 @@
+import { useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 import { toast } from "sonner";
 import {
@@ -10,7 +11,12 @@ import type {
   PullDecisionShas,
   PullWouldDrop,
 } from "@/lib/git/api";
-import { usePullRebaseDecided } from "@/lib/git/queries";
+import {
+  refuseWhileBranchPushes,
+  repoKeys,
+  usePullRebaseDecided,
+} from "@/lib/git/queries";
+import type { Branch } from "@/lib/git/types";
 import { useUiStore } from "@/lib/stores/ui";
 import { promotionBlocksCheckout } from "@/lib/stores/worktree-removal";
 import { toastError } from "@/lib/toast";
@@ -42,6 +48,7 @@ export function usePullDropGuard(
   repoPath: string,
   recovery: StashReapplyRecovery,
 ) {
+  const queryClient = useQueryClient();
   const decided = usePullRebaseDecided(repoPath);
   // The open question carries the repo it was raised in: the decided re-run
   // goes through a hook bound to the LIVE repo, so answering it after a repo
@@ -99,6 +106,21 @@ export function usePullDropGuard(
       setAsked(null);
       return;
     }
+    // The question stays up with the user's choice: only the push must finish;
+    // the decided rebase would rewrite its branch under it.
+    const currentName =
+      queryClient
+        .getQueryData<Branch[]>(repoKeys.branches(repoPath))
+        ?.find((b) => b.isCurrent)?.name ?? null;
+    if (
+      refuseWhileBranchPushes(
+        queryClient,
+        repoPath,
+        refusal.branch,
+        currentName,
+      )
+    )
+      return;
     const shas: PullDecisionShas = {
       branch: refusal.branch,
       decision,

@@ -34,6 +34,7 @@ const CONFLICT_HOOKS = [
   "useResolveConflict",
   "useCheckoutConflictSide",
   "useMarkConflictResolved",
+  "useAcceptSubmoduleConflictSide",
 ];
 
 function load(file) {
@@ -190,15 +191,30 @@ test("the conflict file polls on an interval gated on the panel and the error ki
     /(?<![\w$.])panelActive(?![\w$])/,
     "refetchInterval does not read the panel gate",
   );
-  const retry = onlyValue(src, open, "retry");
-  assert.match(
-    retry.masked,
-    /^\(\s*failureCount\s*,\s*error\s*\)\s*=>\s*failureCount\s*<\s*1\s*&&\s*isAppError\s*\(\s*error\s*\)\s*&&\s*error\.kind\s*===\s*"\s*"$/,
-    "retry must be exactly one retry, for a single AppError kind",
+  assert.equal(
+    onlyValue(src, open, "retry").masked,
+    "retryConflictReadOnIo",
+    "retry must be the conflict reads' shared retryConflictReadOnIo rule",
   );
+  const rule =
+    /\bconst\s+retryConflictReadOnIo\s*=\s*(\(\s*failureCount\s*:\s*number\s*,\s*error\s*:\s*Error\s*\)\s*=>\s*failureCount\s*<\s*1\s*&&\s*isAppError\s*\(\s*error\s*\)\s*&&\s*error\.kind\s*===\s*"\s*")\s*;/.exec(
+      src.masked,
+    );
   assert.ok(
-    hasStringLiteral(src, retry, "io") &&
-      !hasStringLiteral(src, retry, "invalidArgument"),
+    rule,
+    "retryConflictReadOnIo must be exactly one retry, for a single AppError kind",
+  );
+  const ruleValue = {
+    masked: rule[1],
+    source: src.source.slice(
+      rule.index + rule[0].indexOf(rule[1]),
+      rule.index + rule[0].indexOf(rule[1]) + rule[1].length,
+    ),
+    start: rule.index + rule[0].indexOf(rule[1]),
+  };
+  assert.ok(
+    hasStringLiteral(src, ruleValue, "io") &&
+      !hasStringLiteral(src, ruleValue, "invalidArgument"),
     'retry must cover only "io" failures: invalidArgument can never heal',
   );
   assert.equal(
@@ -247,8 +263,8 @@ test("each conflict mutation awaits only the conflict-file re-read, the working 
     );
     assert.match(
       onlyValue(src, open, "invalidateAfter").masked,
-      /^workingTreeKeys\s*\(\s*repo\s*\)$/,
-      `${hook}: invalidateAfter must be workingTreeKeys(repo), so status and diffs refresh unawaited`,
+      /^\[\s*\.\.\.workingTreeKeys\s*\(\s*repo\s*\)\s*,\s*conflictMarkerScanKey\s*\(\s*repo\s*\)\s*,?\s*\]$/,
+      `${hook}: invalidateAfter must be [...workingTreeKeys(repo), conflictMarkerScanKey(repo)], so status, diffs and the whole-file marker scan refresh unawaited`,
     );
     return hook;
   });
@@ -275,7 +291,12 @@ test("every conflict write handler holds a synchronous in-flight guard", () => {
     /\bconst\s+inFlightRef\s*=\s*useRef\s*\(\s*false\s*\)\s*;/,
     "ConflictFileView's `const inFlightRef = useRef(false)` is gone",
   );
-  for (const name of ["acceptRegion", "acceptAll", "markResolved"]) {
+  for (const name of [
+    "acceptRegion",
+    "acceptAll",
+    "markResolved",
+    "acceptSubmoduleSide",
+  ]) {
     const { open, close } = functionBody(src, name);
     const body = src.masked.slice(open + 1, close);
     assert.match(
@@ -302,7 +323,12 @@ test("every conflict write handler holds a synchronous in-flight guard", () => {
 
 test("every conflict write handler re-reads the file when its write fails", () => {
   const src = load(VIEW);
-  for (const name of ["acceptRegion", "acceptAll", "markResolved"]) {
+  for (const name of [
+    "acceptRegion",
+    "acceptAll",
+    "markResolved",
+    "acceptSubmoduleSide",
+  ]) {
     const { open, close } = functionBody(src, name);
     const catches = [
       ...src.masked.slice(open, close).matchAll(/\bcatch\s*\(\s*e\s*\)\s*\{/g),
@@ -558,6 +584,11 @@ test("the header's whole-file actions explain their notConflicted and path-gate 
         /(?<![\w$.])workingUndecodable(?![\w$])/,
         `"${label}" must be disabled while the working file isn't UTF-8 text`,
       );
+      assert.match(
+        prop("disabled"),
+        /(?<![\w$.])aiTooLarge(?![\w$])/,
+        `"${label}" must be disabled while a version is past the prompt budget`,
+      );
     } else {
       // `sideRefusal` is every path refusal but a leaf link, which git's side
       // checkout replaces or removes itself (pinned below and in
@@ -602,12 +633,90 @@ test("the header's whole-file actions explain their notConflicted and path-gate 
   );
   assert.match(
     held[1],
-    /\bcase\s+workingUndecodable\s*:\s*return\s+AI_UNDECODABLE_REASON\s*;/,
-    "aiHeldReason must hold a non-UTF-8 working file with AI_UNDECODABLE_REASON",
+    /\bcase\s+workingUndecodable\s*:\s*return\s+AI_UNDECODABLE_REASON\s*;\s*case\s+aiTooLarge\s*:\s*return\s+AI_TOO_LARGE_REASON\[\s*regionView\s*\?\s*"\s*"\s*:\s*"\s*"\s*\]\s*;\s*default\s*:/,
+    "aiHeldReason must hold a non-UTF-8 working file with AI_UNDECODABLE_REASON, then a file past the prompt budget with AI_TOO_LARGE_REASON",
+  );
+  assert.match(
+    src.masked,
+    /\bconst\s+aiTooLarge\s*=\s*file\.data\s*!==\s*undefined\s*&&\s*exceedsPromptSection\(file\.data\)\s*;/,
+    "aiTooLarge must read the walk gate's shared budget predicate",
   );
   assert.match(
     src.source,
     /\bconst\s+NOT_CONFLICTED_COPY\s*=\s*"This file is no longer conflicted\."\s*;/,
     "NOT_CONFLICTED_COPY must keep the reason copy",
   );
+});
+
+/** Accept all reads the file before its moved check: an outside `git add`
+ *  makes the status poll drop the view behind the confirm, and only the read
+ *  can tell that from the user leaving. The not-conflicted arm touches the
+ *  view (refresh, landing) only while it is still mounted. */
+function pinAcceptAllReadsFirst(source) {
+  const src = { source, masked: maskNonCode(source, true) };
+  assert.match(
+    src.masked,
+    /\bconst\s+mountedRef\s*=\s*useRef\s*\(\s*false\s*\)\s*;\s*useEffect\s*\(\s*\(\)\s*=>\s*\{\s*mountedRef\.current\s*=\s*true\s*;\s*return\s*\(\)\s*=>\s*\{\s*mountedRef\.current\s*=\s*false\s*;\s*\}\s*;\s*\}\s*,\s*\[\s*\]\s*\)/,
+    "ConflictFileView needs a mountedRef set on mount and cleared on unmount",
+  );
+  const { open, close } = functionBody(src, "acceptAll");
+  const body = src.masked.slice(open + 1, close);
+  const read = body.search(/(?<![\w$])await\s+conflictSides\s*\(/);
+  assert.notEqual(read, -1, "acceptAll must await a conflictSides(…) re-read");
+  const moved = [...body.matchAll(/(?<![\w$.])refuseIfMoved\s*\(/g)];
+  assert.equal(
+    moved.length,
+    1,
+    `acceptAll: expected one refuseIfMoved(…) check, found ${moved.length}`,
+  );
+  assert.ok(
+    moved[0].index > read,
+    "acceptAll must re-read before its moved check, or a poll-dropped view reads as the user leaving",
+  );
+  const arm =
+    /\bif\s*\(\s*fresh\s*!==\s*null\s*&&\s*noLongerConflicted\s*\(\s*fresh\s*\)\s*\)\s*\{/.exec(
+      body,
+    );
+  assert.ok(arm, "acceptAll's not-conflicted arm is gone");
+  assert.ok(
+    read < arm.index && arm.index < moved[0].index,
+    "acceptAll's not-conflicted arm must sit between the re-read and the moved check",
+  );
+  const armOpen = arm.index + arm[0].length - 1;
+  assert.match(
+    body.slice(armOpen + 1, matchBrace(body, armOpen)),
+    /^\s*toast\.info\s*\(\s*notConflictedToast\s*\)\s*;\s*if\s*\(\s*!mountedRef\.current\s*\)\s*return\s*;\s*await\s+refreshAfterError\s*\(\s*\)\s*;\s*armLanding\s*\([^;]*\)\s*;\s*return\s*;\s*$/,
+    "the not-conflicted arm must toast, then refresh and land only while mounted",
+  );
+}
+
+test("Accept all re-reads before its moved check", () => {
+  const source = readFileSync(join(REPO_ROOT, VIEW), "utf8");
+  pinAcceptAllReadsFirst(source);
+  const mutate = (text, from, to) => {
+    const out = text.replace(from, to);
+    assert.notEqual(out, text, `the fixture \`${from}\` moved`);
+    return out;
+  };
+  // Built outside assert.throws, so a moved fixture fails instead of passing.
+  const oldOrder = mutate(
+    mutate(
+      source,
+      /if \(refuseIfMoved\(acceptIn, "nothing was resolved"\)\) return;\r?\n/,
+      "",
+    ),
+    "if (!ok) return;",
+    'if (!ok || refuseIfMoved(acceptIn, "nothing was resolved")) return;',
+  );
+  const ungated = mutate(
+    source,
+    /if \(!mountedRef\.current\) return;\r?\n\s*/,
+    "",
+  );
+  for (const [mutant, reason] of [
+    [oldOrder, /re-read before its moved check/],
+    [ungated, /refresh and land only while mounted/],
+  ]) {
+    assert.throws(() => pinAcceptAllReadsFirst(mutant), reason);
+  }
 });

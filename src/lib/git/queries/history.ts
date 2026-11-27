@@ -5,8 +5,10 @@ import {
   useQueryClient,
 } from "@tanstack/react-query";
 import { useCallback, useEffect, useRef } from "react";
+import { useHideWhitespace } from "@/lib/settings/hide-whitespace";
 import * as api from "../api";
 import type { DiffStatEntry } from "../types";
+import { readViewDiff } from "../whitespace-diff";
 import { keepPreviousDataForRepo, repoKeys } from "./core";
 import { commitOnRemoteOptions } from "./prs";
 
@@ -47,6 +49,33 @@ export function useCommitSearch(repo: string, query: string) {
   });
 }
 
+/** True when `q` can be a commit-id prefix: 4-64 hex after trim, any case —
+ *  the same gate as the Rust command's validation, so the query never sends
+ *  an input the backend would refuse. */
+export const isShaPrefixQuery = (q: string) =>
+  /^[0-9a-f]{4,64}$/.test(q.trim().toLowerCase());
+
+/** 1-3 hex chars after trim: too short for the SHA arm (git's minimum prefix
+ *  is 4), so search-all's checked line claims messages only. */
+export const isShortHexQuery = (q: string) =>
+  /^[0-9a-f]{1,3}$/.test(q.trim().toLowerCase());
+
+/** Search-all's SHA arm: every commit whose id starts with the prefix,
+ *  on-branch first. Idle until `query` is a hex prefix. */
+export function useCommitPrefixLookup(repo: string, query: string) {
+  const q = query.trim().toLowerCase();
+  return useQuery({
+    // Under the ["repo", repo, "log-search"] prefix so HEAD-move invalidation
+    // covers it; the {sha} leaf keeps the grep's string-q keys from prefixing
+    // this non-infinite shape. No placeholderData: a q-keyed lookup must never
+    // serve another query's answer.
+    queryKey: ["repo", repo, "log-search", { sha: q }] as const,
+    queryFn: () => api.gitFindCommitsByPrefix(repo, q),
+    enabled: isShaPrefixQuery(q),
+    networkMode: "always",
+  });
+}
+
 // Shared query definitions so the hook and the prefetch path can't drift.
 // Commits are immutable, so once fetched their data never goes stale.
 const commitDetailsOptions = (repo: string, hash: string) =>
@@ -65,10 +94,16 @@ const commitFilesOptions = (repo: string, hash: string) =>
     networkMode: "always",
   });
 
-const commitFileDiffOptions = (repo: string, hash: string, file: string) =>
+const commitFileDiffOptions = (
+  repo: string,
+  hash: string,
+  file: string,
+  hide: boolean,
+) =>
   queryOptions({
-    queryKey: repoKeys.commitFileDiff(repo, hash, file),
-    queryFn: () => api.gitCommitFileDiff(repo, hash, file),
+    queryKey: [...repoKeys.commitFileDiff(repo, hash, file), hide] as const,
+    queryFn: () =>
+      readViewDiff(hide, (iw) => api.gitCommitFileDiff(repo, hash, file, iw)),
     staleTime: Number.POSITIVE_INFINITY,
     networkMode: "always",
   });
@@ -100,10 +135,25 @@ export function useCommitFileDiff(
   file: string | null,
   enabled = true,
 ) {
+  const hide = useHideWhitespace();
   return useQuery({
-    ...commitFileDiffOptions(repo, hash ?? "", file ?? ""),
+    ...commitFileDiffOptions(repo, hash ?? "", file ?? "", hide),
     enabled: enabled && hash !== null && file !== null,
     placeholderData: keepPreviousDataForRepo(repo),
+  });
+}
+
+/** One commit file's diff with whitespace SHOWN, whatever the setting: for a reader that
+ *  compares the two modes. No placeholder, so `data` is always this key's own answer. */
+export function useCommitFilePlainDiff(
+  repo: string,
+  hash: string | null,
+  file: string | null,
+  enabled: boolean,
+) {
+  return useQuery({
+    ...commitFileDiffOptions(repo, hash ?? "", file ?? "", false),
+    enabled: enabled && hash !== null && file !== null,
   });
 }
 
@@ -114,6 +164,7 @@ export function useCommitFileDiff(
  *  forge read, wait for the commit to be selected. */
 export function usePrefetchCommit(repo: string, withOnRemote: boolean) {
   const queryClient = useQueryClient();
+  const hide = useHideWhitespace();
   return useCallback(
     async (hash: string) => {
       queryClient.prefetchQuery(commitDetailsOptions(repo, hash));
@@ -125,20 +176,23 @@ export function usePrefetchCommit(repo: string, withOnRemote: boolean) {
       );
       const first = files?.[0]?.path;
       if (first) {
-        queryClient.prefetchQuery(commitFileDiffOptions(repo, hash, first));
+        queryClient.prefetchQuery(
+          commitFileDiffOptions(repo, hash, first, hide),
+        );
       }
     },
-    [queryClient, repo, withOnRemote],
+    [queryClient, repo, withOnRemote, hide],
   );
 }
 
 /** Warms a single file's diff within a commit (row hover / adjacent file). */
 export function usePrefetchCommitFileDiff(repo: string) {
   const queryClient = useQueryClient();
+  const hide = useHideWhitespace();
   return useCallback(
     (hash: string, file: string) =>
-      queryClient.prefetchQuery(commitFileDiffOptions(repo, hash, file)),
-    [queryClient, repo],
+      queryClient.prefetchQuery(commitFileDiffOptions(repo, hash, file, hide)),
+    [queryClient, repo, hide],
   );
 }
 

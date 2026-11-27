@@ -44,6 +44,11 @@ export const capabilities: Capability[] = [
   {
     group: "Diffs & staging",
     label:
+      "Hide whitespace changes in working-tree, commit, file-history, compare, stash and pull request diffs, so re-indented code shows only the lines whose content changed",
+  },
+  {
+    group: "Diffs & staging",
+    label:
       "Line, hunk & file staging — drag the line numbers or use a keybind; one drag picks up added and removed lines together in unified or split view, with Shift to take one side; files that aren't UTF-8 text stage and discard as a whole",
   },
   {
@@ -53,16 +58,44 @@ export const capabilities: Capability[] = [
   },
   {
     group: "Diffs & staging",
+    label:
+      "Double-click a changed file to open it in your editor, or its default program",
+  },
+  {
+    group: "Diffs & staging",
     label: "Stage or discard part of a brand-new, untracked file",
   },
   {
     group: "Diffs & staging",
-    label: "Image diffing & collapsible surrounding context",
+    label: "Image diffs with dimensions and file sizes",
+  },
+  {
+    group: "Diffs & staging",
+    label: "Collapsible surrounding context",
   },
   {
     group: "Diffs & staging",
     label:
-      "Raw ⇄ Preview toggle on markdown & MDX diffs — read the change as rendered prose",
+      "Expand the lines around a change in pull request diffs — GitHub, GitLab and Bitbucket, GitHub fork pull requests included",
+  },
+  {
+    group: "Diffs & staging",
+    label: "Image previews in pull request files and commits",
+  },
+  {
+    group: "Diffs & staging",
+    label:
+      "Binary files show their size change — old and new size, and how much larger or smaller, on GitHub and Bitbucket pull requests too",
+  },
+  {
+    group: "Diffs & staging",
+    label:
+      "Open a non-image binary file with unstaged changes, or one an agent session changed, in its default program, or show it in Explorer, right from its diff",
+  },
+  {
+    group: "Diffs & staging",
+    label:
+      "Raw ⇄ Preview toggle on markdown & MDX diffs — read the change as rendered prose, repository images included",
     highlight: true,
   },
   {
@@ -71,8 +104,22 @@ export const capabilities: Capability[] = [
   },
   {
     group: "Diffs & staging",
+    label: "Filter the file list beside a diff by path",
+  },
+  {
+    group: "Diffs & staging",
     label:
       "Flat list ⇄ compacted directory tree in the Changes panel — collapsible folders, keyboard-first",
+  },
+  {
+    group: "Diffs & staging",
+    label:
+      "Stage, unstage, discard or stash the shown files of a folder from its context menu in the directory tree view",
+  },
+  {
+    group: "Diffs & staging",
+    label:
+      "Collapse the Staged or Changes section to focus on the other, counts and Stage all / Unstage all still in reach",
   },
   {
     group: "Diffs & staging",
@@ -93,7 +140,7 @@ export const capabilities: Capability[] = [
   {
     group: "Branches & history",
     label:
-      "Branch compare — ahead/behind, three-dot diff, jump to PR, commit menu + tags",
+      "Branch compare — ahead/behind, three-dot diff, jump to PR, commit menu + tags, against local or any remote's branches",
     highlight: true,
   },
   {
@@ -103,7 +150,12 @@ export const capabilities: Capability[] = [
   {
     group: "Branches & history",
     label:
-      "Push or publish a branch to any remote — no checkout needed, with its progress on the branch's row",
+      "Push or publish a branch to any remote — no checkout needed, with its progress on the branch's row; pushes follow Git's push-remote settings, and publishing a new branch asks first and names where it's going",
+  },
+  {
+    group: "Branches & history",
+    label:
+      "Rename a branch on its remote too — open pull or merge requests on the old name are listed before you confirm, and the dialog says so when it couldn't check for them",
   },
   {
     group: "Branches & history",
@@ -121,12 +173,37 @@ export const capabilities: Capability[] = [
   {
     group: "Branches & history",
     label:
-      "Clean up branches in bulk — archive or delete stale ones in one sweep, including branches merged through a pull request",
+      "Keep a branch local — Push, Publish, force push and Create PR are held with the reason, plus an optional pre-push hook that stops terminal pushes in that clone",
+  },
+  {
+    group: "Branches & history",
+    label:
+      "Clean up branches in bulk — archive or delete stale ones in one sweep, filtered by merged, closed pull request, or idle",
     highlight: true,
   },
   {
     group: "Branches & history",
+    label:
+      "See whether a stale branch's work already went into the default branch before you delete it, usually even when later commits edited the same lines (Git 2.38+)",
+  },
+  {
+    group: "Branches & history",
+    label:
+      "Include worktree-held branches in a cleanup, removing each clean, unlocked worktree first",
+  },
+  {
+    group: "Branches & history",
+    label:
+      "Restore a deleted branch at its commit — from the delete notice or from Recover lost work, with Clean up deleting each branch only at the commit it listed",
+  },
+  {
+    group: "Branches & history",
     label: "Paged, filterable commit history with rich detail",
+  },
+  {
+    group: "Branches & history",
+    label:
+      "Search all history by message or SHA — paste a full or short hash to find its commit",
   },
   { group: "Branches & history", label: "File history & line blame" },
   { group: "Branches & history", label: "Commit-author avatars in history" },
@@ -136,8 +213,13 @@ export const capabilities: Capability[] = [
   {
     group: "Rewrite & recovery",
     label:
-      "Interactive rebase — reword / squash / fixup / edit / drop / reorder, atomic replay",
+      "Interactive rebase — reword / squash / fixup / edit / drop / reorder, atomic replay, newest- or oldest-first list",
     highlight: true,
+  },
+  {
+    group: "Rewrite & recovery",
+    label:
+      "Edit a commit's author and committer dates — one commit or several, typed or picked",
   },
   {
     group: "Rewrite & recovery",
@@ -156,7 +238,7 @@ export const capabilities: Capability[] = [
   {
     group: "Rewrite & recovery",
     label:
-      "In-app conflict editor — current / incoming / both, or mark files resolved as they stand on disk",
+      "In-app conflict editor — current / incoming / both, a conflicts-left count with next / previous jumps, submodule conflicts resolved by picking a commit, or mark files resolved as they stand on disk",
   },
   { group: "Rewrite & recovery", label: "Stash browser" },
   {
@@ -194,12 +276,27 @@ export const capabilities: Capability[] = [
   {
     group: "Pull requests & review",
     label:
+      "Resolve a local PR's conflicts before it's approved, in an isolated worktree",
+  },
+  {
+    group: "Pull requests & review",
+    label:
       "See when a pull request won't merge cleanly — and resolve the conflicts in-app, in an isolated worktree",
   },
   {
     group: "Pull requests & review",
     label:
       "A blocked merge names why — unmet checks & required approvals (GitHub), the blocking reason (GitLab)",
+  },
+  {
+    group: "Pull requests & review",
+    label:
+      "Edit the merge commit message before you merge, with Reset to default (GitHub, GitLab, Bitbucket & local PRs)",
+  },
+  {
+    group: "Pull requests & review",
+    label:
+      "Merge dialog starts from a GitLab or Bitbucket request's own delete-source-branch choice",
   },
   {
     group: "Pull requests & review",
@@ -232,7 +329,7 @@ export const capabilities: Capability[] = [
   {
     group: "Pull requests & review",
     label:
-      "Compose a review from the diff — batch drafts, submit with a verdict",
+      "Compose a review from the diff — batch drafts, submit with a verdict, and a retry from the same dialog that could post twice asks first",
   },
   {
     group: "Pull requests & review",
@@ -282,7 +379,12 @@ export const capabilities: Capability[] = [
   {
     group: "Pull requests & review",
     label:
-      "Refresh the PR list on demand — one press re-reads the list, its checks, conflict chips & review grouping",
+      "Open, Merged & Closed PR tabs — merged work kept apart from PRs closed without merging",
+  },
+  {
+    group: "Pull requests & review",
+    label:
+      "Refresh the PR list on demand — one press re-reads the list, its checks, conflict chips, review grouping & the pull request you have open",
   },
 
   // — Forges & trackers —
@@ -368,7 +470,7 @@ export const capabilities: Capability[] = [
   {
     group: "Projects",
     label:
-      "Project boards — GitHub Projects as a kanban, table or roadmap, with saved views and keyboard reordering",
+      "Project boards — GitHub Projects as a kanban, table or roadmap, with saved views and drag or keyboard reordering",
     highlight: true,
   },
   {
@@ -379,12 +481,17 @@ export const capabilities: Capability[] = [
   {
     group: "Projects",
     label:
-      "Project card order — reorder cards within a column from the keyboard, saved as the project's own order GitHub shows everyone",
+      "Project card order — drag cards to a new place or another column, or reorder them from the keyboard, saved as the project's own order GitHub shows everyone",
   },
   {
     group: "Projects",
     label:
       "Project cards & drafts — add issues, PRs or Markdown drafts, edit a draft or convert it to an issue & peek at issue and PR cards with Space",
+  },
+  {
+    group: "Projects",
+    label:
+      "Project cards open in the app — another repository's issue or PR in your local clone of it, or across a fork, with Open on GitHub always one row away",
   },
   {
     group: "Projects",
@@ -440,6 +547,11 @@ export const capabilities: Capability[] = [
   {
     group: "CI, tags & releases",
     label:
+      "Actions run filters & typed inputs — filter runs by workflow, event, status, branch and actor; typed Run-workflow inputs; a Workflows section and forge link-outs (GitLab & Bitbucket take the pipeline filters)",
+  },
+  {
+    group: "CI, tags & releases",
+    label:
       "Tags, releases & cross-platform assets — edit notes (GitHub & GitLab), sync the updater manifest (GitHub)",
   },
   {
@@ -450,6 +562,11 @@ export const capabilities: Capability[] = [
     group: "CI, tags & releases",
     label:
       "Fork activity — a repo's recently active forks, with ahead/behind on GitHub",
+  },
+  {
+    group: "CI, tags & releases",
+    label:
+      "Star history — a GitHub repo's stars week by week, over a year or all time",
   },
   {
     group: "CI, tags & releases",
@@ -512,8 +629,28 @@ export const capabilities: Capability[] = [
   {
     group: "Repository & workspace",
     label:
+      "Reopen a repository in the worktree you left it from, with the worktree named on its row and Shift-click to open the main workspace",
+  },
+  {
+    group: "Repository & workspace",
+    label:
+      "Check out a GitHub, GitLab, or Bitbucket pull or merge request in place, or into its own worktree so reviewing it never touches your current branch or files",
+  },
+  {
+    group: "Repository & workspace",
+    label:
       "Submodule manager — add, remove, update & track branches, edit URLs, open as repo",
     highlight: true,
+  },
+  {
+    group: "Repository & workspace",
+    label:
+      "Pin a submodule to any commit: pick it from a branch or tag's history and it is checked out and staged together",
+  },
+  {
+    group: "Repository & workspace",
+    label:
+      "Changed submodules say what changed in the Changes list, with the commits and uncommitted files listed in place of a diff",
   },
   {
     group: "Repository & workspace",
@@ -529,7 +666,7 @@ export const capabilities: Capability[] = [
   {
     group: "Repository & workspace",
     label:
-      "Push menu for a branch tracking a differently named branch — push to it, or publish under its own name",
+      "Publish a branch under its own name when it tracks a differently named one, from the sync bar or the branch's menu; a push into the tracked branch is left out when that's the remote's default branch",
   },
   {
     group: "Repository & workspace",
@@ -570,11 +707,16 @@ export const capabilities: Capability[] = [
   {
     group: "Repository & workspace",
     label:
-      "Narrow windows & split-screen layouts — down to 640px, with a collapsible sidebar and diff file list",
+      "Narrow windows & split-screen layouts — down to 640px at 100% zoom, with a collapsible sidebar and diff file list",
   },
   {
     group: "Repository & workspace",
     label: "Themes — System, Light, Dark & a softer Slate",
+  },
+  {
+    group: "Repository & workspace",
+    label:
+      "Interface zoom — 80–200% (capped to what your display fits), from the keyboard, Ctrl/⌘+scroll or a Settings stepper with one-press Reset",
   },
 
   // — Admin & settings —
@@ -613,6 +755,10 @@ export const capabilities: Capability[] = [
   },
   {
     group: "Admin & settings",
+    label: "Per-repo merge default — start with the head-branch delete ticked",
+  },
+  {
+    group: "Admin & settings",
     label: "Git hooks manager — husky / pre-commit / lefthook aware",
   },
   {
@@ -628,6 +774,11 @@ export const capabilities: Capability[] = [
     highlight: true,
   },
   { group: "Keyboard & Markdown", label: "Arrow-key navigation on every list" },
+  {
+    group: "Keyboard & Markdown",
+    label:
+      "Back & Forward — keys or mouse side buttons, across repositories after a board card or notification",
+  },
   { group: "Keyboard & Markdown", label: "Generated shortcut cheat sheet" },
   { group: "Keyboard & Markdown", label: "GitHub-Desktop-compatible defaults" },
   {
@@ -648,7 +799,12 @@ export const capabilities: Capability[] = [
   {
     group: "Keyboard & Markdown",
     label:
-      "@mention & #reference autocomplete, plus !123 on GitLab — GitHub & GitLab comments, replies, release notes, local PRs & issues",
+      "@mention & #reference autocomplete, plus !123 on GitLab, with open, closed and merged work marked by state — GitHub & GitLab comments, replies, release notes, local PRs & issues",
+  },
+  {
+    group: "Keyboard & Markdown",
+    label:
+      "Images in comments & descriptions — paste a screenshot or attach an image in GitHub & GitLab issue and pull request comments, new issues & pull requests, and title and description edits",
   },
   {
     group: "Keyboard & Markdown",
@@ -732,6 +888,12 @@ export const capabilities: Capability[] = [
     group: "AI · generate & review",
     ai: true,
     label: "Queue the other review mode while one streams — runs it next",
+  },
+  {
+    group: "AI · generate & review",
+    ai: true,
+    label:
+      "Post any past review from its history row — posted ones are marked, and posting twice asks first",
   },
   {
     group: "AI · generate & review",
@@ -831,6 +993,12 @@ export const capabilities: Capability[] = [
   {
     group: "AI · agents & sessions",
     ai: true,
+    label:
+      "opencode 1.x and 2.x (2.x from 2.2.0, tested with opencode 2.2.0 to 2.3.2) — on opencode 2, effort levels follow the model",
+  },
+  {
+    group: "AI · agents & sessions",
+    ai: true,
     label: "Watch the agent work step by step, with an inline diff per edit",
   },
   {
@@ -888,6 +1056,12 @@ export const capabilities: Capability[] = [
     label:
       "Use GitDesktop as an MCP server — read-only default, opt-in write ladder",
     highlight: true,
+  },
+  {
+    group: "AI · MCP & providers",
+    ai: true,
+    label:
+      "Projects over MCP — agents read GitHub project boards, and with remote writes on add & move cards, set fields and post status updates",
   },
   {
     group: "AI · MCP & providers",

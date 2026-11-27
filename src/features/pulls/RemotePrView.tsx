@@ -20,6 +20,7 @@ import { openUrl } from "@tauri-apps/plugin-opener";
 import {
   Fragment,
   type ReactNode,
+  type RefObject,
   useCallback,
   useEffect,
   useEffectEvent,
@@ -30,6 +31,8 @@ import {
 } from "react";
 import { toast } from "sonner";
 import { ConfirmDialog } from "@/components/confirm-dialog";
+import { DetailRailFilterStatus } from "@/components/detail-rail";
+import { DetailTitleRow } from "@/components/detail-title-row";
 import { DiffStat } from "@/components/diff-stat";
 import { DisabledReasonButton } from "@/components/disabled-reason-button";
 import { ForgeUserAvatar } from "@/components/forge-user-avatar";
@@ -37,6 +40,7 @@ import { SelectControl } from "@/components/form/fields";
 import { HeldFrame, heldParentProps } from "@/components/held-frame";
 import { ListRowSkeletons } from "@/components/list-row-skeleton";
 import { Markdown } from "@/components/markdown/markdown";
+import { hostedImagesFor } from "@/components/markdown/markdown-images";
 import type { MarkdownEditorHandle } from "@/components/markdown-editor";
 import {
   MetaFieldLabel,
@@ -55,6 +59,10 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Spinner } from "@/components/ui/spinner";
+import {
+  FILE_FILTER_SURFACES,
+  useFileListFilter,
+} from "@/components/use-file-list-filter";
 import { CommentComposer } from "@/features/conversations/CommentComposer";
 import { CommitsList } from "@/features/conversations/CommitsList";
 import {
@@ -65,6 +73,7 @@ import { ConversationScrollArea } from "@/features/conversations/ConversationScr
 import { DeleteCommentDialog } from "@/features/conversations/DeleteCommentDialog";
 import {
   EditTitleBodyDialog,
+  rereadEditedItem,
   useEditTitleBody,
 } from "@/features/conversations/EditTitleBodyDialog";
 import { LabelsPopover } from "@/features/conversations/LabelsPopover";
@@ -94,12 +103,36 @@ import {
   filterDiffByAiIgnore,
   unreadableNameCount,
 } from "@/lib/ai/ignore";
+import {
+  failCommentPost,
+  landCommentPost,
+  REQUEST_CHANGES_IMAGES_REASON,
+  referencesStaged,
+  updatedToast,
+  withFailedReferences,
+} from "@/lib/attachments/comment-post";
+import {
+  ATTACHING_REASON,
+  failedAttachmentsOf,
+  uploadingReason,
+} from "@/lib/attachments/references";
+import {
+  beginAttachmentPost,
+  draftKeyFor,
+  endDraftAttachments,
+} from "@/lib/attachments/store";
+import { useAttachmentSupport } from "@/lib/attachments/use-attachment-support";
+import {
+  useAttachmentOwner,
+  useDraftAttachments,
+} from "@/lib/attachments/use-draft-attachments";
 import { triggerAutomations } from "@/lib/automations/runner";
 import { prOpenEligible } from "@/lib/automations/sync";
 import {
   isDeletionBlocked,
   isMergeMethodAllowed,
   isPromotionBranch,
+  mergeDeleteStartsTicked,
 } from "@/lib/branch-rules/match";
 import {
   useEffectiveBranchRules,
@@ -107,7 +140,12 @@ import {
 } from "@/lib/branch-rules/queries";
 import { copyText } from "@/lib/clipboard";
 import { entityKeyNumber, entityKeyScope } from "@/lib/entity-hold";
-import { presentError } from "@/lib/error-summary";
+import {
+  appErrorDetail,
+  isPrArchivedRefusal,
+  presentError,
+} from "@/lib/error-summary";
+import { focusIsLost } from "@/lib/focus-lost";
 import {
   gitFetch,
   type MergeStrategy,
@@ -115,6 +153,7 @@ import {
   type RemotePrResolveHandle,
 } from "@/lib/git/api";
 import { displayLogin } from "@/lib/git/bot-login";
+import { checkedOutNames } from "@/lib/git/checkout-route";
 import {
   binaryRowPaths,
   sectionIsBinary,
@@ -130,13 +169,16 @@ import {
   isStackWritePendingFor,
   itemFieldValuesOptions,
   itemProjectsOptions,
+  mergeMessageDefaultsOptions,
   PIPELINE_IN_FLIGHT,
   type PrWriteKind,
   pendingWriteMatching,
   pendingWriteOfKind,
   prApprovalsOptions,
   prChecksRecheck,
+  prDetailsOptions,
   prDiffOptions,
+  prDiffText,
   prUpdateBranchKeys,
   recheckRunsAfterPush,
   repoKeys,
@@ -159,8 +201,10 @@ import {
   useForgeStatus,
   useGlArmAutoMerge,
   useGlCancelAutoMerge,
+  useGlMergingWatch,
   useGlMrMergeState,
   useGlMrTimeStats,
+  useMergeMessageDefaults,
   useMergePr,
   useMergeRemotePr,
   useMinimizeComment,
@@ -169,9 +213,10 @@ import {
   usePendingThreadWrites,
   usePrApprovals,
   usePrBaseDivergence,
+  usePrContentRevs,
   usePrDetails,
   usePrDiff,
-  usePrList,
+  usePrListPage,
   usePrMergeability,
   usePrReactions,
   usePrReviewThreads,
@@ -196,6 +241,7 @@ import {
   useUnrequestChangesPr,
   writeAccessReason,
 } from "@/lib/git/queries";
+import { isSessionBranchName } from "@/lib/git/ref-name";
 import {
   detectStackOffer,
   isNativeStack,
@@ -206,12 +252,21 @@ import {
   type ApprovalState,
   type ForgeProvider,
   type ForgeUserRef,
+  listPageRows,
+  OPEN_IN_BROWSER,
+  PR_ARCHIVED_READONLY_MESSAGE,
   type PrDetails,
   type PrInfo,
+  type PrListPage,
   type PrThreadOut,
+  prConversationHold,
+  prDiffTarget,
   prHeadSha,
-  providerLabel,
   type RemoteLens,
+  savedProvider,
+  shownProvider,
+  shownProviderLabel,
+  UNKNOWN_HOST,
 } from "@/lib/git/types";
 import { useHotkeyAction } from "@/lib/hotkeys/hotkeys";
 import { useGenerateChordHint } from "@/lib/hotkeys/useGenerateChord";
@@ -226,7 +281,7 @@ import {
   useOfflineHold,
 } from "@/lib/offline-writes";
 import type { PrSection } from "@/lib/pulls/pr-section";
-import { PR_NOUN } from "@/lib/pulls/pr-state";
+import { PR_NOUN, prStateWord } from "@/lib/pulls/pr-state";
 import {
   type ClearReviewDraftsVars,
   LOCAL_REVIEW_WRITES_FAMILY,
@@ -235,8 +290,9 @@ import {
 } from "@/lib/pulls/review-drafts";
 import { remoteStateMatches } from "@/lib/remote-state-filter";
 import { useRepoLens } from "@/lib/repo-lens/queries";
-import { useAiEnabled } from "@/lib/settings/queries";
+import { useAiEnabled, useSettings } from "@/lib/settings/queries";
 import { useConfirm } from "@/lib/stores/confirm";
+import { useConflictResolve } from "@/lib/stores/conflict-resolve";
 import { refuseIfSwitched } from "@/lib/stores/notifications";
 import { queuedMergeKey, useUiStore } from "@/lib/stores/ui";
 import { promotionBlocksCheckout } from "@/lib/stores/worktree-removal";
@@ -248,7 +304,27 @@ import { useRetained } from "@/lib/use-retained";
 import { useToastClearance } from "@/lib/use-toast-clearance";
 import { cn } from "@/lib/utils";
 import { ChecksRollup } from "./ChecksRollup";
+import {
+  type HeadPendingKind,
+  headPendingKind,
+  submitReviewHeadHold,
+} from "./head-pending";
 import { LinkedIssuesField } from "./LinkedIssuesField";
+import {
+  type DeleteBranchBlock,
+  MergePrDialog,
+  mergeDialogFinalFocus,
+} from "./MergePrDialog";
+import {
+  MERGE_LABEL,
+  MERGE_METHOD_RULE_REASON,
+  MERGE_METHOD_SETTINGS_REASON,
+  mergeMessageHold,
+  mergeMessagePlan,
+  mergeMessagesToSend,
+  planHeadSha,
+  useMergeMessageDraft,
+} from "./merge-message";
 import { mergeStripArm } from "./merge-strip-arm";
 import { PendingReviewBar } from "./PendingReviewBar";
 import { PendingReviewStrip } from "./PendingReviewStrip";
@@ -263,10 +339,18 @@ import {
 } from "./PrMergeabilityBanner";
 import { PrReviewPanel } from "./PrReviewPanel";
 import { PrTasksChip, PrTasksSection } from "./PrTasksSection";
+import {
+  CHECKOUT_SPLIT_CLASS,
+  checkoutRunningReason,
+  HeldCheckoutCaret,
+  PrWorktreeCheckout,
+  type PrWorktreeCheckoutHandle,
+  plainCheckoutTarget,
+} from "./PrWorktreeCheckout";
 import { prSectionAnswered } from "./pr-section-answered";
 import {
-  MergePrDialog,
   MrTimeTracking,
+  PrDiffFailedNotice,
   PrFilesPane,
 } from "./RemotePrViewParts";
 import {
@@ -275,7 +359,11 @@ import {
 } from "./ResolveRemotePrView";
 import { ReviewComposer } from "./ReviewComposer";
 import { ReviewersPopover, userRefHint } from "./ReviewersPopover";
-import { ReviewThreadsBlock, type SuggestionApply } from "./ReviewThreads";
+import {
+  ReviewThreadsBlock,
+  type SuggestionApply,
+  ThreadReplyHoldContext,
+} from "./ReviewThreads";
 import {
   StackOffer,
   type StackOfferHandle,
@@ -290,6 +378,7 @@ import {
 } from "./useBranchRequiredChecks";
 import { useGeneratePrDescription } from "./useGeneratePrDescription";
 import {
+  type BodyRef,
   composeBodyWithJiraRefs,
   composeBodyWithRefs,
   splitBodyRefBlock,
@@ -297,6 +386,73 @@ import {
   useLinkedIssueChips,
 } from "./useLinkedIssueChips";
 import { usePrCapabilities } from "./usePrCapabilities";
+
+/** The Files tab's one owner of the diff Retry across its two placements (the
+ *  tab's own line and the pane's). A Retry that leaves under focus while
+ *  another mounts in the same commit hands focus to the new one; one that goes
+ *  for good lands focus on the Files host (`useRetryFocusRescue`). The pane's
+ *  own Retry above a drawable patch is not one of them: when the last element
+ *  focused inside the host has left and focus is lost as one of these mounts,
+ *  the new one takes it. A live element, or focus outside the host, keeps it. */
+function useDiffRetryOwner(shown: boolean) {
+  const rescue = useRetryFocusRescue(shown);
+  const node = useRef<HTMLButtonElement | null>(null);
+  const handoff = useRef(false);
+  const arrived = useRef(false);
+  const lastIn = useRef<Element | null>(null);
+  const rescueRef = rescue.retryRef;
+  const rescueHostRef = rescue.hostRef;
+  const hostRef = useCallback(
+    (el: HTMLElement | null) => {
+      rescueHostRef(el);
+      if (el === null) return;
+      const onIn = (e: FocusEvent) => {
+        lastIn.current = e.target instanceof Element ? e.target : null;
+      };
+      // Focus moving elsewhere forgets it; a removal (no related target) doesn't.
+      const onOut = (e: FocusEvent) => {
+        if (e.relatedTarget instanceof Node && !el.contains(e.relatedTarget))
+          lastIn.current = null;
+      };
+      el.addEventListener("focusin", onIn);
+      el.addEventListener("focusout", onOut);
+      return () => {
+        el.removeEventListener("focusin", onIn);
+        el.removeEventListener("focusout", onOut);
+        lastIn.current = null;
+        rescueHostRef(null);
+      };
+    },
+    [rescueHostRef],
+  );
+  const retryRef = useCallback(
+    (el: HTMLButtonElement | null) => {
+      const cleanup = rescueRef(el);
+      node.current = el;
+      if (el !== null) arrived.current = true;
+      return () => {
+        cleanup();
+        handoff.current = el !== null && el.contains(document.activeElement);
+        if (node.current === el) node.current = null;
+      };
+    },
+    [rescueRef],
+  );
+  useLayoutEffect(() => {
+    const handed = handoff.current;
+    const mounted = arrived.current;
+    handoff.current = false;
+    arrived.current = false;
+    const target = node.current;
+    if (target === null) return;
+    const left = lastIn.current;
+    if (handed && document.activeElement === document.body)
+      target.focus({ preventScroll: true });
+    else if (mounted && left !== null && !left.isConnected && focusIsLost())
+      target.focus({ preventScroll: true });
+  });
+  return { hostRef, retryRef };
+}
 
 /** The git remote a lens resolves to, mirroring the backend's own mapping
  *  (github/mod.rs:73 `lens_remote`). Exhaustive on purpose: a widened `RemoteLens`
@@ -314,13 +470,6 @@ function lensRemoteName(lens: RemoteLens): string {
     }
   }
 }
-
-const MERGE_LABEL: Record<MergeStrategy, string> = {
-  merge: "Create a merge commit",
-  squash: "Squash and merge",
-  rebase: "Rebase and merge",
-  fast_forward: "Fast-forward",
-};
 
 /** Each strategy's server-side repo setting. Bitbucket's fast_forward has no
  *  GitHub server toggle, so it reads `null` (unknown). */
@@ -374,6 +523,27 @@ function isServerMergeDisabled(pr: PrDetails, s: MergeStrategy): boolean {
   return SERVER_MERGE_FLAG[s](pr) === false;
 }
 
+/** The Merge trigger's and the open dialog's hold while GitLab's head guard is
+ *  unknown. */
+const MERGE_GUARD_MISSING_REASON =
+  "Reload to merge — couldn't load the head commit to guard the merge";
+
+/** The open merge dialog's hold once the request stopped reading OPEN, by its
+ *  state; any state not listed is no longer open. */
+const MERGE_NOT_OPEN_REASON: Partial<Record<string, (noun: string) => string>> =
+  {
+    MERGING: (noun) => `This ${noun} is already being merged.`,
+  };
+const mergeNoLongerOpen = (noun: string) => `This ${noun} is no longer open.`;
+
+/** Own keys only: a forge string such as `toString` falls to the default. */
+export function mergeNotOpenReason(state: string, noun: string): string {
+  const reason = Object.hasOwn(MERGE_NOT_OPEN_REASON, state)
+    ? MERGE_NOT_OPEN_REASON[state]
+    : undefined;
+  return (reason ?? mergeNoLongerOpen)(noun);
+}
+
 /** Defensive fallback for a `busy` hold whose term `composerReason` doesn't
  *  (yet) name — coverage holds today, but this keeps the four sites that
  *  guard against it in step rather than re-typing the sentence. */
@@ -381,7 +551,7 @@ const BUSY_HOLD_FALLBACK_REASON = "Another operation is in progress";
 
 /** The PR's row in any cached list page of this repo and lens, for the loading
  *  frame: its title, state, author and branches are what the header's first rows
- *  wrap around. `usePrList`'s key carries the lens at index 3, and a fork numbers
+ *  wrap around. The list key carries the lens at index 3, and a fork numbers
  *  its pull requests independently of its parent. */
 function cachedPrRow(
   queryClient: QueryClient,
@@ -389,10 +559,12 @@ function cachedPrRow(
   lens: RemoteLens,
   number: number,
 ): PrInfo | undefined {
-  for (const [key, rows] of queryClient.getQueriesData<PrInfo[]>({
+  const pages = queryClient.getQueriesData<PrInfo[] | PrListPage>({
     queryKey: repoKeys.prList(repo),
-  })) {
-    if (key[3] !== lens || !Array.isArray(rows)) continue;
+  });
+  for (const [key, page] of pages) {
+    const rows = listPageRows(page);
+    if (key[3] !== lens || !rows) continue;
     const row = rows.find((r) => r.number === number);
     if (row) return row;
   }
@@ -448,12 +620,14 @@ function PrLoadingFrame({
   return (
     <>
       <span role="status" className="sr-only">
-        {PR_SWITCH_LOADING_REASON}
+        {`Loading this ${noun}…`}
       </span>
       <header className="@container/pr-header space-y-2 border-b px-4 py-3">
-        <div className="flex flex-wrap items-start gap-2">
-          <h2 className="min-w-0 flex-auto text-sm font-medium break-words">
-            {title === undefined ? (
+        {/* A heading holding only the hidden skeleton is announced empty. */}
+        <DetailTitleRow
+          headingAs={title === undefined ? "div" : "h2"}
+          heading={
+            title === undefined ? (
               <Skeleton
                 aria-hidden
                 className="inline-block h-4 w-80 max-w-full align-middle"
@@ -465,10 +639,11 @@ function PrLoadingFrame({
                   #{number}
                 </span>
               </>
-            )}
-          </h2>
+            )
+          }
+        >
           {actions}
-        </div>
+        </DetailTitleRow>
         <div
           aria-hidden
           className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground"
@@ -547,6 +722,232 @@ const TAB_NAME: Record<PrSection, string> = {
   review: "Review",
 };
 
+export type FooterFocusTarget = "close" | "reopen";
+
+/**
+ * Hands focus across the docked footer swap a close or reopen causes: the
+ * outgoing footer unmounts with the focused button, dropping focus to <body>.
+ * Armed by the action (only when focus was inside the outgoing footer) for the
+ * PR it was fired on; it lands on the counterpart button when that footer
+ * mounts, only while that PR is on screen and focus still sits on <body>.
+ * Change-only, so a footer swapped by a refetch with nothing armed moves
+ * nothing; a PR change drops the arm unconsumed. Handlers go through `run`;
+ * its tests can't see the view's painted-footer gates, refs or closures.
+ */
+export function useFooterFocusSwap({
+  entityKey,
+  closeShown,
+  reopenShown,
+  closeRef,
+  reopenRef,
+}: {
+  entityKey: string;
+  /** The open footer (and its Close button) is painted. */
+  closeShown: boolean;
+  /** The closed footer (and its Reopen button) is painted. */
+  reopenShown: boolean;
+  closeRef: RefObject<HTMLButtonElement | null>;
+  reopenRef: RefObject<HTMLButtonElement | null>;
+}) {
+  const pendingRef = useRef<{ target: FooterFocusTarget; key: string } | null>(
+    null,
+  );
+  const prevRef = useRef({ closeShown, reopenShown });
+  const liveKeyRef = useLatestRef(entityKey);
+  useLayoutEffect(() => {
+    const prev = prevRef.current;
+    prevRef.current = { closeShown, reopenShown };
+    const pending = pendingRef.current;
+    if (pending === null) return;
+    if (pending.key !== entityKey) {
+      pendingRef.current = null;
+      return;
+    }
+    const toClose = pending.target === "close";
+    const wasShown = toClose ? prev.closeShown : prev.reopenShown;
+    const shown = toClose ? closeShown : reopenShown;
+    if (wasShown || !shown) return;
+    pendingRef.current = null;
+    if (document.activeElement !== document.body) return;
+    (toClose ? closeRef : reopenRef).current?.focus();
+  }, [closeShown, reopenShown, entityKey, closeRef, reopenRef]);
+  /** Arms for the PR it addresses. A key that isn't the PR on screen is
+   *  refused, so a late arm never replaces the shown PR's arm. */
+  function arm(target: FooterFocusTarget, key: string) {
+    if (key !== liveKeyRef.current) return;
+    pendingRef.current = { target, key };
+  }
+  /** A failed write leaves the footer, and focus on its button, standing.
+   *  Compare-and-clear on the key it armed with: a later PR's arm survives. */
+  function disarm(key: string) {
+    if (pendingRef.current?.key === key) pendingRef.current = null;
+  }
+  return {
+    arm,
+    disarm,
+    /** A footer action: ownership is read before any await (a confirm takes
+     *  focus), `prepare` false bails unarmed, the arm lands right before
+     *  `write`, and a failed write disarms. A throwing `prepare` propagates. */
+    async run({
+      footer,
+      target,
+      key,
+      prepare,
+      write,
+      onWriteError,
+    }: {
+      footer: HTMLElement | null;
+      target: FooterFocusTarget;
+      key: string;
+      prepare: () => Promise<boolean>;
+      write: () => Promise<void>;
+      onWriteError: (e: unknown) => void;
+    }) {
+      const ownsFocus = !!footer?.contains(document.activeElement);
+      if (!(await prepare())) return;
+      // A footer swapped out during `prepare` has nothing left to hand focus
+      // from; an arm taken then would land on some later, unrelated swap.
+      if (ownsFocus && footer?.isConnected) arm(target, key);
+      try {
+        await write();
+      } catch (e) {
+        disarm(key);
+        onWriteError(e);
+      }
+    },
+  };
+}
+
+/**
+ * The archived-PR latch. An archived pull request has no read signal, so a refused
+ * write latches the conversation read-only for the PR it was sent on, but only
+ * while that PR is still on screen at the refusal: a late one from a PR the user
+ * left would replace the shown PR's latch, which the reset then clears. Any other
+ * PR on screen clears it (render-time reset), so it never outlives that PR.
+ */
+export function useArchivedLatch(entityKey: string) {
+  const [archivedFor, setArchivedFor] = useState<string | null>(null);
+  if (archivedFor !== null && archivedFor !== entityKey) setArchivedFor(null);
+  const entityKeyRef = useLatestRef(entityKey);
+  return {
+    archived: archivedFor === entityKey,
+    /** Call from a write's catch with the entity key pinned when it started. */
+    latchIfArchived(sentOn: string, error: unknown) {
+      if (isPrArchivedRefusal(error) && entityKeyRef.current === sentOn)
+        setArchivedFor(sentOn);
+    },
+  };
+}
+
+type ConversationHold = { composer: string | null; reactions: string | null };
+
+/**
+ * The conversation hold as the latest render saw it, for a handler to re-read
+ * after its awaits. `read` answers only while that render showed the PR the
+ * handler was sent on, fresh: a held or placeholder frame's hold is another PR's.
+ */
+export function useLiveConversationHold(
+  entityKey: string,
+  stale: boolean,
+  hold: ConversationHold,
+) {
+  const latestRef = useLatestRef({ entityKey, stale, hold });
+  return {
+    read(sentOn: string): ConversationHold | null {
+      const latest = latestRef.current;
+      return latest.entityKey === sentOn && !latest.stale ? latest.hold : null;
+    },
+    /** Whether the latest render still selects the PR the handler was sent on.
+     *  The key is repository, lens and number, so a refetch never changes it. */
+    isOn(sentOn: string): boolean {
+      return latestRef.current.entityKey === sentOn;
+    },
+  };
+}
+
+/** GitHub's refusal of a reaction it won't take. Its generic permission error,
+ *  so it never proves the PR archived and never latches. */
+export function isPrReactionRefusal(error: unknown): boolean {
+  if (typeof error !== "object" || error === null) return false;
+  const { kind, message } = error as { kind?: unknown; message?: unknown };
+  if (kind !== "gh" || typeof message !== "string") return false;
+  const detail = appErrorDetail(kind, message);
+  return (
+    detail.includes(
+      "does not have the correct permissions to execute `AddReaction`",
+    ) ||
+    detail.includes(
+      "does not have the correct permissions to execute `RemoveReaction`",
+    )
+  );
+}
+
+export const PR_REACTION_REFUSED_MESSAGE =
+  "GitHub refused the reaction. This pull request may be archived, or you may not have permission to react to it.";
+
+/** A Close-with-comment whose conversation went read-only under its confirm.
+ *  An archived pull request takes no close either, so only a lock offers the
+ *  retry without the comment. */
+export function closeWithheldMessage(number: number, reason: string): string {
+  if (reason === PR_ARCHIVED_READONLY_MESSAGE)
+    return `#${number} wasn't closed. ${reason} Your draft is kept.`;
+  return `#${number} wasn't closed. ${reason} Choose Close again to close it without your comment. Your draft is kept.`;
+}
+
+/** A change request sent without the draft its held conversation won't take. */
+export function requestedWithoutCommentMessage(reason: string): string {
+  return `Requested changes without your comment. ${reason} Your draft is kept.`;
+}
+
+/** The palette's route to the comment box, offered only where there is a box to
+ *  focus and it would take a comment: a resolve takes the whole view over, the
+ *  other sub-tabs have no composer, and a held composer is read-only. */
+export function useFocusCommentAction(
+  focus: () => void,
+  {
+    threadActive,
+    canComment,
+    composerHold,
+  }: {
+    threadActive: boolean;
+    canComment: boolean;
+    composerHold: string | null;
+  },
+) {
+  useHotkeyAction(
+    "focus-comment",
+    focus,
+    threadActive && canComment && composerHold === null,
+  );
+}
+
+/** `text` with `lines` appended as a trailing block, joined as the composers do. */
+function withRefLines(text: string, lines: string[]): string {
+  if (lines.length === 0) return text;
+  return [text.trimEnd(), lines.join("\n")].filter(Boolean).join("\n\n");
+}
+
+/** The edit path's chip cluster: the native tracker's, a linked Jira
+ *  project's, or none. */
+type EditCluster = "native" | "jira" | null;
+
+function editClusterOf(
+  canLinkIssues: boolean,
+  canJiraMention: boolean,
+): EditCluster {
+  if (canLinkIssues) return "native";
+  if (canJiraMention) return "jira";
+  return null;
+}
+
+/** A stored body's trailing refs (either cluster) as one comparable string. */
+function editRefsKey(parts: { refs: BodyRef[]; jiraRefs: string[] }): string {
+  return [
+    ...parts.refs.map((r) => `${r.keyword} #${r.number}`),
+    ...parts.jiraRefs,
+  ].join("\n");
+}
+
 export function RemotePrView({
   repoPath,
   number,
@@ -556,13 +957,20 @@ export function RemotePrView({
 }) {
   const queryClient = useQueryClient();
   // The read view is provider-neutral; GitHub-only mutations (full reviews,
-  // ready-for-review, checkout) route through `gh_*` and gate on `canWrite`
+  // ready-for-review) route through `gh_*` and gate on `canWrite`
   // ("not a known read-only provider"), NOT `provider === "github"` — so a pending
   // or failed forge-status probe never strips a GitHub PR's write controls.
   const forge = useForgeStatus(repoPath);
   const provider = forge.data?.provider;
-  const remoteLabel = providerLabel(provider);
-  const prNoun = PR_NOUN[provider ?? "github"];
+  // Copy names the saved provider until the probe answers; gates keep the raw probe.
+  const settings = useSettings();
+  const shown = shownProvider(
+    forge.data,
+    savedProvider(settings.data?.recentRepos, repoPath),
+  );
+  const hostName = shownProviderLabel(shown);
+  const remoteLabel = hostName ?? UNKNOWN_HOST;
+  const prNoun = PR_NOUN[shown ?? "github"];
   // The single lens-resolution point for this surface: every PR read/write below
   // targets the fork (origin) or its parent (upstream) — "origin" everywhere but a
   // GitHub fork whose lens is set upstream.
@@ -601,6 +1009,7 @@ export function RemotePrView({
   // convention: usePrCapabilities).
   const {
     canWrite,
+    canCheckout,
     writeBlocked,
     canComment,
     canChangeState,
@@ -626,6 +1035,13 @@ export function RemotePrView({
     canSubmitReview,
   } = usePrCapabilities(forge.data, provider, writeAccess.data);
   const [section, setSection] = useState<PrSection>("conversation");
+  // A section pick is a user action whose state lives here, so it claims the
+  // epoch first and a pending continuation yields to it. The automatic
+  // corrections below (the pending landing, the fallback) set it silently.
+  const pickSection = (next: PrSection) => {
+    useUiStore.getState().noteUserInteraction();
+    setSection(next);
+  };
   // The <Activity> gate every polling read below carries.
   const repoTab = useUiStore((s) => s.repoTab);
   const selectedPr = useUiStore((s) => s.selectedPr);
@@ -658,7 +1074,14 @@ export function RemotePrView({
     section === "conversation" && !!provider,
     lens,
   );
-  const targetDiff = usePrDiff(repoPath, number, lens);
+  const targetDiff = usePrDiff(
+    repoPath,
+    number,
+    lens,
+    targetDetails.data !== undefined && !targetDetails.isPlaceholderData
+      ? prDiffTarget(targetDetails.data)
+      : undefined,
+  );
   const targetReactions = usePrReactions(
     repoPath,
     canReact ? number : null,
@@ -681,7 +1104,12 @@ export function RemotePrView({
         forgeSettled: !forge.isPending,
         reactions: canReact ? targetReactions : null,
         tasks: canTasks ? targetTasks : null,
-        diff: targetDiff,
+        // Details that failed with nothing loaded name no head, so no diff read
+        // will run: that failure answers the Files section.
+        diff:
+          targetDetails.isError && targetDetails.data === undefined
+            ? targetDetails
+            : targetDiff,
       }),
     // The PR on screen may stand in when it is of the same repo and lens (the
     // key's prefix); the reducer adds that it settled. Never the placeholder: a
@@ -703,7 +1131,15 @@ export function RemotePrView({
   // do nothing. Declared up here beside `details` because the gates that need it
   // (the update-branch derivation among them) run well before the strip does.
   const detailsStale = hold.holding || detailsPlaceholder;
-  const prDiff = usePrDiff(repoPath, shownNumber, lens);
+  // Read under the head the details name, the one usePrContentRevs reads.
+  const prDiff = usePrDiff(
+    repoPath,
+    shownNumber,
+    lens,
+    details.data !== undefined && !detailsPlaceholder
+      ? prDiffTarget(details.data)
+      : undefined,
+  );
   // The selected PR's late reads, warmed while the hold keeps the old one on
   // screen so they are cached when it swaps in, rather than filling it in after.
   // Gated as their consumers are, on the selected PR's own state where known.
@@ -788,6 +1224,18 @@ export function RemotePrView({
   const mergeState = useGlMrMergeState(
     repoPath,
     repoTab === "pulls" && canAutoMerge && details.data?.state === "OPEN"
+      ? shownNumber
+      : null,
+  );
+  // A GitLab MR mid-merge (MERGING) watches its own slim merge-state read until the
+  // lock ends; a gate of its own, since the auto-merge read above wants OPEN.
+  useGlMergingWatch(
+    repoPath,
+    repoTab === "pulls" &&
+      provider === "gitlab" &&
+      hold.interactive &&
+      !detailsPlaceholder &&
+      details.data?.state === "MERGING"
       ? shownNumber
       : null,
   );
@@ -919,7 +1367,7 @@ export function RemotePrView({
   // (`prSectionAnswered`, the hold's rule too): reviews, comments, claimed
   // threads, timeline events, reaction counts and the Bitbucket tasks above them
   // appear together, so no row inserts above another after.
-  const feedReady = prSectionAnswered("conversation", {
+  const feedAnswered = prSectionAnswered("conversation", {
     threads: reviewThreads,
     timeline: provider ? timeline : null,
     forgeSettled: !forge.isPending,
@@ -927,6 +1375,15 @@ export function RemotePrView({
     tasks: canTasks ? prTasks : null,
     diff: prDiff,
   });
+  // Once open, the feed stays open for its PR: a later refetch of a read that
+  // failed with nothing loaded turns it pending again, which would close the
+  // feed and unmount the section whose mount refetched it. Each section shows
+  // its own wait or failure from there. A PR switch closes it.
+  const [feedOpenFor, setFeedOpenFor] = useState<string | null>(null);
+  let feedLatch = feedOpenFor === hold.shownKey ? feedOpenFor : null;
+  if (feedAnswered) feedLatch = hold.shownKey;
+  if (feedLatch !== feedOpenFor) setFeedOpenFor(feedLatch);
+  const feedReady = feedLatch !== null;
   // The header chip's "View" asks for the tasks section, which mounts with the
   // feed: armed per shown PR and consumed once the section is in the DOM.
   const [tasksScrollFor, setTasksScrollFor] = useState<string | null>(null);
@@ -937,6 +1394,7 @@ export function RemotePrView({
   // A stack member can sit on the list tab that isn't showing, so hops arm the
   // tab align (plain `selectPr` clears it).
   const selectPrWithAlign = useUiStore((s) => s.selectPrWithAlign);
+  const markLinkHop = useUiStore((s) => s.markLinkHop);
   // Merge-queue record for THIS pull request. The forge reports the queue once,
   // in the merge outcome, and nothing fetchable carries it afterwards, so the
   // store is the only source and the PR leaving OPEN is the only retraction.
@@ -1015,6 +1473,12 @@ export function RemotePrView({
   const rulesSettling = useEffectiveBranchRulesSettling(repoPath);
   const defaultBranch = useDefaultBranch(repoPath);
   const [selectedPath, setSelectedPath] = useState<string | null>(null);
+  // A user file pick, noted first so a pending continuation (a markdown
+  // `#N` lookup) strands; the automatic selections stay silent.
+  const pickPath = (path: string) => {
+    useUiStore.getState().noteUserInteraction();
+    setSelectedPath(path);
+  };
   // Commits-tab drill-in: the selected commit's oid, or null for the list. Reset
   // when the PR number changes (below, alongside the file-selection reset).
   const [selectedCommitOid, setSelectedCommitOid] = useState<string | null>(
@@ -1135,6 +1599,11 @@ export function RemotePrView({
   // resolve worktree whose variables name no PR. Only checkout's own PR spins.
   const runningCheckout = pendingWriteOfKind(pendingWrites, "checkout");
   const checkoutPending = writePending("checkout");
+  // Shared by the plain checkout and its worktree flavor: either holds both.
+  const checkoutRunning = checkoutRunningReason(
+    runningCheckout,
+    checkoutPending,
+  );
   const abortResolvePending =
     pendingWriteOfKind(pendingWrites, "abort-resolve") !== undefined;
   // Every footer/state control and its palette twin holds while a write to THIS PR
@@ -1205,12 +1674,18 @@ export function RemotePrView({
   useHotkeyAction(
     "pr-ready-for-review",
     () => {
-      if (shownIsDraft !== true || detailsStale) return;
+      if (
+        shownIsDraft !== true ||
+        details.data?.state !== "OPEN" ||
+        detailsStale
+      )
+        return;
       void markReadyForReview();
     },
     isSelectedPr &&
       draftPairVisible &&
       shownIsDraft === true &&
+      details.data?.state === "OPEN" &&
       !busy &&
       !detailsStale,
   );
@@ -1242,9 +1717,12 @@ export function RemotePrView({
   }
   // An in-view hop: the hold's inert frame takes focus off the stack row the user
   // moved to, so the member it named gets its row back once that PR is shown.
+  // Only a clicked member is a link hop; the arrow keys and the two stepping
+  // actions browse the stack like a list.
   const stackHopRef = useRef<number | null>(null);
-  function hopToStackMember(member: number) {
+  function hopToStackMember(member: number, followed = false) {
     stackHopRef.current = member;
+    if (followed) markLinkHop();
     selectPrWithAlign({ kind: "remote", id: String(member) });
   }
   function goToStackNeighbor(delta: 1 | -1) {
@@ -1280,7 +1758,7 @@ export function RemotePrView({
     !details.data?.stack &&
     !(details.data?.stackUnknown ?? false) &&
     !details.data?.crossRepository;
-  const offerList = usePrList(
+  const offerList = usePrListPage(
     repoPath,
     offerEnabled,
     "open",
@@ -1293,7 +1771,7 @@ export function RemotePrView({
   // The offer's own expansion lives in the component; the palette twins reach it
   // through this handle so both entry points land on the same Confirm button.
   const offerRef = useRef<StackOfferHandle>(null);
-  const openPrs = offerEnabled ? (offerList.data ?? []) : [];
+  const openPrs = offerEnabled ? (listPageRows(offerList.data) ?? []) : [];
   const currentRow = openPrs.find((p) => p.number === shownNumber);
   const stackOffer = currentRow ? detectStackOffer(currentRow, openPrs) : null;
   // The offer's members in the same bottom→top order, dropped if a member has
@@ -1762,6 +2240,8 @@ export function RemotePrView({
     const target = resolve ?? findResolve.data;
     if (!target) return;
     if (!(await useConfirm.getState().ask(DISCARD_RESOLVE_CONFIRM))) return;
+    // At the request, so a failed discard still ends its tree's AI run.
+    useConflictResolve.getState().retire(target.worktreePath);
     try {
       await abortRemotePrResolve.mutateAsync({
         worktreePath: target.worktreePath,
@@ -1851,6 +2331,50 @@ export function RemotePrView({
 
   // Keyed on the PR on screen, so a hold keeps showing the held PR's draft.
   const compose = useKeyedEntityState(hold.shownKey, "");
+  const attachOwner = useAttachmentOwner("pr-comment", true);
+  const attachGate = useAttachmentSupport({
+    forge: forge.data,
+    access: writeAccess.data,
+    enabled: canComment,
+  });
+  // The composer lays its own hold over this one; the draft key carries the
+  // shown PR, so a late stage appends to the draft it started for.
+  const attachments = useDraftAttachments({
+    draftKey: draftKeyFor("pr-comment", hold.shownKey),
+    owner: attachOwner,
+    gateReason: attachGate,
+    holdReason: null,
+    writeDraft: (key, update) =>
+      compose.setFor(key.slice(key.indexOf("|") + 1), update),
+  });
+  const { archived, latchIfArchived } = useArchivedLatch(entityKey);
+  // Read off the rendered PR's own details only: a placeholder is another PR's.
+  // The provider only picks the hold's copy, so it names the shown one.
+  const conversationHold = prConversationHold(
+    detailsPlaceholder ? undefined : details.data,
+    archived,
+    shown,
+  );
+  // Both waits below apply only while the draft would ride: a held conversation's
+  // request goes without it.
+  // Request changes posts the draft through a command that carries no images.
+  const requestHeldForImages = (requested: boolean) =>
+    !requested &&
+    conversationHold.composer === null &&
+    referencesStaged(compose.value, attachments.images);
+  // Request changes sends the draft as it stands and then ends it, so it waits
+  // for a stage in flight whatever the text holds.
+  const requestHeldForAttaching = (requested: boolean) =>
+    !requested && conversationHold.composer === null && attachments.attaching;
+  // Writes whose body rides a confirm or an await re-read the hold at the send.
+  const liveHold = useLiveConversationHold(
+    entityKey,
+    detailsStale,
+    conversationHold,
+  );
+  // Quote entry points withhold over a placeholder (the quote would be another
+  // PR's) and while the composer is read-only (the draft could never post).
+  const quoteHeld = detailsPlaceholder || conversationHold.composer !== null;
   const [deletingCommentId, setDeletingCommentId] = useState<string | null>(
     null,
   );
@@ -1860,8 +2384,8 @@ export function RemotePrView({
     string | null
   >(null);
   const [mergeOpen, setMergeOpen] = useState(false);
-  // The cleanup note a queued merge came back with (a head-branch deletion that
-  // failed), carried on the chip's tooltip. Keyed so it can never paint onto
+  // The note a queued merge came back with (why it isn't confirmed merged yet),
+  // carried on the chip's tooltip. Keyed so it can never paint onto
   // another pull request; the queue record itself lives in the store, which is
   // why the chip survives a switch away and back while this detail doesn't.
   const [queuedWarning, setQueuedWarning] = useState<{
@@ -1873,6 +2397,34 @@ export function RemotePrView({
   // Whether the open merge dialog is arming auto-merge (vs merging now) — set by
   // the dropdown item that opened it, read by confirmMerge + the dialog copy.
   const [mergeAuto, setMergeAuto] = useState(false);
+  // The message rows' defaults, read only while the dialog is open and no merge
+  // of it runs, so a merge's own settle never re-reads the PR it merged. Never its
+  // isPending/isPaused: this view is reused across PRs (record-scoped pending).
+  const mergeDefaults = useMergeMessageDefaults(
+    repoPath,
+    number,
+    mergeStrategy,
+    lens,
+    mergeOpen &&
+      hold.interactive &&
+      !(mergeAuto ? armAutoMergePending : mergePending),
+  );
+  const mergePlan = mergeMessagePlan({
+    data: mergeDefaults.data,
+    failed: mergeDefaults.error !== null,
+    paused: mergeDefaults.fetchStatus === "paused",
+    onRetry: () => void mergeDefaults.refetch(),
+  });
+  const mergeDraft = useMergeMessageDraft(mergePlan);
+  // One open request of the dialog. A failure is written only onto the session
+  // it started in, and a kept failure reopens with its text (same PR, strategy
+  // and auto flag).
+  const [mergeSession, setMergeSession] = useState<object | null>(null);
+  const mergeSessionRef = useLatestRef(mergeSession);
+  const [mergeFailure, setMergeFailure] = useState<{
+    session: object;
+    text: string;
+  } | null>(null);
   // Linked-issue chips on the EDIT path: the chips OWN the trailing ref block, so
   // on save the body is re-composed from the (stripped) text + the chips' refs —
   // never a raw body that would double the refs the chips already carry.
@@ -1887,29 +2439,124 @@ export function RemotePrView({
   // the dialog's local state rather than the shared form, which the issue views
   // reuse and which has no base field.
   const [editBase, setEditBase] = useState("");
+  // The base an earlier save of this open dialog already applied (a partial
+  // save, or an Err that saved its other changes), so Save again doesn't resend
+  // it; null on open.
+  const [savedEditBase, setSavedEditBase] = useState<string | null>(null);
+  const sentEditBaseRef = useRef<string | undefined>(undefined);
+  // The edit draft is keyed on the selected PR, the one the write addresses.
+  const editDraftKey = draftKeyFor("pr-edit", entityKey);
+  // Per open of the edit dialog: the base and trailing refs it last seeded, the
+  // chip cluster it last acted under, and whether the user changed the active
+  // cluster since. A resume keeps it.
+  const editFollowRef = useRef<{
+    draftKey: string;
+    base: { seeded: string; seen: string };
+    refsKey: string;
+    cluster: EditCluster;
+    chipsTouched: boolean;
+  } | null>(null);
+  const activeCluster = editClusterOf(canLinkIssues, canJiraMention);
+  // The committed render's cluster, for handlers that outlive their render (a
+  // generation's chunks); written in an effect so a discarded render never lands.
+  const liveClusterRef = useRef(activeCluster);
+  useLayoutEffect(() => {
+    liveClusterRef.current = activeCluster;
+  }, [activeCluster]);
+  // The last cluster this open dialog seeded or took the block over under, for
+  // the draft key it was set under. While no cluster is active the block stays
+  // in its chips, so a cluster going away mid-edit neither drops a reference
+  // line nor puts one back in the text. State, since `fresh` reads it in render.
+  const [editOwner, setEditOwner] = useState<{
+    draftKey: string;
+    cluster: EditCluster;
+  } | null>(null);
+  const blockCluster =
+    activeCluster ??
+    (editOwner?.draftKey === editDraftKey ? editOwner.cluster : null);
+  /** A stored body as the edit field's text plus `cluster`'s trailing refs.
+   *  Pure, so the item's current copy can be read in render. */
+  function editBodyParts(
+    stored: string,
+    cluster: EditCluster,
+  ): {
+    text: string;
+    refs: BodyRef[];
+    jiraRefs: string[];
+  } {
+    // Native: numeric refs → chips; any trailing Jira line rides back in `text`
+    // so an unedited save can't drop it. Jira: the mirror.
+    if (cluster === null) return { text: stored, refs: [], jiraRefs: [] };
+    return splitBodyRefBlock(stored, cluster);
+  }
   const edit = useEditTitleBody({
-    onSave: async ({ title, body }) => {
-      await editPr.mutateAsync({
+    onSave: ({ title, body }, begin) => {
+      // The block cluster's chips own the trailing ref block — re-compose from
+      // the stripped text + its chips, never the raw body (that would double
+      // the refs).
+      let finalBody = body;
+      if (blockCluster === "jira")
+        finalBody = composeBodyWithJiraRefs(body, jiraChips);
+      else if (blockCluster === "native")
+        finalBody = composeBodyWithRefs(body, linkedIssues);
+      // Retarget only when the picker actually moved: an unchanged base is
+      // still a forge write, and GitHub rejects one on a stacked PR.
+      const base =
+        editBase && editBase !== (savedEditBase ?? details.data?.baseRefName)
+          ? editBase
+          : undefined;
+      sentEditBaseRef.current = base;
+      return editPr.mutateAsync({
         number,
         title,
-        // The active cluster owns the trailing ref block — re-compose from the
-        // stripped text + its chips, never the raw body (that would double the refs).
-        body:
-          canJiraMention && jiraChips.length > 0
-            ? composeBodyWithJiraRefs(body, jiraChips)
-            : canLinkIssues
-              ? composeBodyWithRefs(body, linkedIssues)
-              : body,
-        // Retarget only when the picker actually moved: an unchanged base is
-        // still a forge write, and GitHub rejects one on a stacked PR.
-        base:
-          editBase && editBase !== details.data?.baseRefName
-            ? editBase
-            : undefined,
+        body: finalBody,
+        base,
+        attachments: begin?.(finalBody),
       });
     },
-    successToast: "Pull request updated",
+    successToast: updatedToast("pr", prNoun),
+    fresh:
+      details.data === undefined || detailsStale
+        ? null
+        : {
+            title: details.data.title,
+            body: editBodyParts(details.data.body, blockCluster).text,
+          },
+    attach: {
+      draftKey: editDraftKey,
+      kind: "pr",
+      noun: prNoun,
+      seedBody: (stored, submitted) => partialSaveText(stored, submitted),
+      onPartialSaved: () => {
+        const sent = sentEditBaseRef.current;
+        if (sent !== undefined) setSavedEditBase(sent);
+      },
+      reread: () =>
+        rereadEditedItem(
+          queryClient,
+          prDetailsOptions(repoPath, number, lens).queryKey,
+        ),
+    },
   });
+  const editAttachOwner = useAttachmentOwner("pr-edit", true);
+  const editAttachGate = useAttachmentSupport({
+    forge: forge.data,
+    access: writeAccess.data,
+    enabled: edit.open,
+  });
+  const editAttachments = useDraftAttachments({
+    draftKey: editDraftKey,
+    owner: editAttachOwner,
+    gateReason: editAttachGate,
+    holdReason: null,
+    writeDraft: (key, update) => {
+      if (edit.ownsDraft(key))
+        edit.form.setFieldValue("body", (prev) => update(prev));
+    },
+  });
+  // A save carrying images and a generation never overlap: a partial save
+  // re-seeds the description, which must not land under a stream.
+  const editSavingImages = editAttachments.posting > 0;
   // Local branches for the base picker, fetched only while the dialog is open.
   // The PR's current base is force-kept: it may be archived, or (fork/upstream
   // lens) have no local branch at all, and it must stay displayable either way.
@@ -1956,6 +2603,86 @@ export function RemotePrView({
     commitSubjects: details.data?.commits.map((c) => c.headline) ?? [],
     link: jiraLink.data ?? null,
   });
+  /** Resets `cluster`'s chips from a stored body's parts. Either hook's reset
+   *  is safe while it is disabled: it skips its title probes then. */
+  function resetEditChips(
+    parts: { refs: BodyRef[]; jiraRefs: string[] },
+    cluster: EditCluster,
+  ) {
+    if (cluster === "native") resetLinkedIssues(parts.refs);
+    else if (cluster === "jira") resetJiraChips(parts.jiraRefs);
+  }
+  // Marks the active cluster changed by the user, so no follow resets it.
+  function markEditChipsTouched() {
+    if (editFollowRef.current) editFollowRef.current.chipsTouched = true;
+  }
+  // Follows the PR into its open edit dialog. The base moves only while the
+  // picker holds its seed; the chips reset only while the user hasn't changed
+  // the cluster (extraction adds chips after open, so the list can't say
+  // "untouched"). A cluster newly turning on takes the stored block over only
+  // while its chips are unchanged and the description still holds what the
+  // hook last recorded (a value compare can't tell a reference the user deleted
+  // from one the text follow stripped); otherwise the cluster counts as touched.
+  const followEdit = useEffectEvent(
+    (
+      open: boolean,
+      draftKey: string,
+      base: string | undefined,
+      stored: string | undefined,
+      cluster: EditCluster,
+    ) => {
+      const record = editFollowRef.current;
+      if (!open || record === null || record.draftKey !== draftKey) return;
+      if (base === undefined || stored === undefined) return;
+      if (record.base.seen !== base) {
+        record.base.seen = base;
+        if (base !== record.base.seeded && editBase === record.base.seeded) {
+          setEditBase(base);
+          record.base.seeded = base;
+        }
+      }
+      if (cluster !== record.cluster) {
+        record.cluster = cluster;
+        if (cluster === null) return;
+        setEditOwner({ draftKey, cluster });
+        if (record.chipsTouched) return;
+        const baseline = edit.untouchedBaseline("body");
+        if (baseline === "seeded") {
+          const parts = editBodyParts(stored, cluster);
+          record.refsKey = editRefsKey(parts);
+          resetEditChips(parts, cluster);
+          return;
+        }
+        // A re-seed holds the stored block in the text itself, which the text
+        // follow never strips: move a trailing block out of the text into the
+        // chips, else leave the text owning its references once.
+        if (baseline === "reseeded") {
+          const parts = editBodyParts(edit.form.getFieldValue("body"), cluster);
+          const refs = cluster === "native" ? parts.refs : parts.jiraRefs;
+          if (refs.length > 0) {
+            edit.form.setFieldValue("body", parts.text, {
+              dontRunListeners: true,
+            });
+            record.refsKey = editRefsKey(parts);
+            resetEditChips(parts, cluster);
+            return;
+          }
+        }
+        record.chipsTouched = true;
+        return;
+      }
+      const parts = editBodyParts(stored, cluster);
+      const refsKey = editRefsKey(parts);
+      if (record.chipsTouched || refsKey === record.refsKey) return;
+      record.refsKey = refsKey;
+      resetEditChips(parts, cluster);
+    },
+  );
+  const followBase = detailsStale ? undefined : details.data?.baseRefName;
+  const followBody = detailsStale ? undefined : details.data?.body;
+  useLayoutEffect(() => {
+    followEdit(edit.open, editDraftKey, followBase, followBody, blockCluster);
+  }, [edit.open, editDraftKey, followBase, followBody, blockCluster]);
   const prGen = useGeneratePrDescription(repoPath);
   const composerRef = useRef<MarkdownEditorHandle>(null);
   // The generate-commit-message binding's title suffix. The chord itself lives in
@@ -2034,6 +2761,12 @@ export function RemotePrView({
     // (its title says how to clear); a re-click must not fire the Premium-only
     // undo path. Bitbucket falls through to the revoke below.
     if (requested && !canUnrequestChanges) return;
+    if (requestHeldForImages(requested) || requestHeldForAttaching(requested))
+      return;
+    const reqFor = entityKey;
+    // What the press showed wins: a draft held then stays out even if the hold
+    // lifts before the send.
+    const heldAtPress = conversationHold.composer;
     // Same as toggleApproval: mirror usePrApprovals' literal "origin" lens segment.
     const key = [
       "repo",
@@ -2046,6 +2779,19 @@ export function RemotePrView({
     // Same guard as toggleApproval: cancel an in-flight approvals refetch so it
     // can't land after the optimistic flip and revert it.
     await queryClient.cancelQueries({ queryKey: key });
+    const draft = compose.value.trim();
+    // Both writes go through the hooks' live repository and lens, so a
+    // selection moved during the cancel would send either to another PR.
+    if (!liveHold.isOn(reqFor)) {
+      toast.warning(
+        requested
+          ? `The change request on #${number} wasn't withdrawn because another ${prNoun} was opened meanwhile.`
+          : `Changes weren't requested on #${number} because another ${prNoun} was opened meanwhile.${
+              draft !== "" ? " Your draft is kept." : ""
+            }`,
+      );
+      return;
+    }
     const prev = queryClient.getQueryData<ApprovalState>(key);
     if (prev) {
       queryClient.setQueryData<ApprovalState>(key, {
@@ -2064,13 +2810,28 @@ export function RemotePrView({
       return;
     }
     const submittedFor = entityKey;
+    // A held conversation still takes the change request (a review action, not
+    // a comment), but not the draft, which stays in the box. A hold at the press
+    // or at the send withholds it; the reason is the one still in effect.
+    const live = liveHold.read(reqFor);
+    const heldNow = live ? live.composer : heldAtPress;
+    const heldReason = heldNow ?? heldAtPress;
+    const withheld = heldReason !== null && draft !== "";
     try {
       await requestChangesPr.mutateAsync({
         number,
-        body: compose.value.trim(),
+        body: withheld ? "" : draft,
       });
+      if (withheld) {
+        toast.warning(requestedWithoutCommentMessage(heldReason));
+        return;
+      }
       toast.success("Requested changes");
+      // Under a hold the box is left alone even when it read empty: an image
+      // still staging into it lands after the send, and a clear would drop it.
+      if (heldReason !== null) return;
       compose.clearFor(submittedFor);
+      endDraftAttachments(draftKeyFor("pr-comment", submittedFor));
     } catch (e) {
       if (prev) queryClient.setQueryData(key, prev);
       onError(e);
@@ -2079,47 +2840,81 @@ export function RemotePrView({
 
   async function submitComment() {
     const body = compose.value.trim();
-    if (!body || detailsStale) return;
+    if (!body || detailsStale || conversationHold.composer !== null) return;
     // Clear the draft immediately (the perceived-speed win) and append the
     // synthetic comment optimistically; on error restore the draft, but only if
     // that PR's composer is still empty so we never clobber newly-typed text.
     const submittedFor = entityKey;
+    const draftKey = draftKeyFor("pr-comment", submittedFor);
+    const ticket = beginAttachmentPost(
+      draftKey,
+      body,
+      hostedImagesFor(mentions.refs?.repoPath, mentions.ghHost) !== undefined,
+    );
     compose.set("");
     try {
-      await comment.mutateAsync({
+      const outcome = await comment.mutateAsync({
         number,
         body,
         author: forge.data?.login ?? "You",
+        attachments: ticket?.refs,
+        postToken: ticket?.token,
       });
-      toast.success("Comment added");
+      // A partial post says so in the strip above the editor instead.
+      if (failedAttachmentsOf(outcome).length === 0)
+        toast.success("Comment added");
+      const failed = landCommentPost(draftKey, ticket, body, outcome);
+      if (failed !== null)
+        compose.setFor(submittedFor, (prev) =>
+          withFailedReferences(prev, failed),
+        );
     } catch (e) {
+      failCommentPost(ticket);
       compose.setFor(submittedFor, (prev) => (prev.trim() ? prev : body));
+      latchIfArchived(submittedFor, e);
       onError(e);
     }
   }
 
   // A typed draft rides Close/Reopen rather than being discarded by them. Gated
-  // on `canComment` so the labels below never promise a comment the provider
-  // won't take.
-  const draftRidesStateChange = canComment && !!compose.value.trim();
+  // on `canComment` and a live composer so the labels below never promise a
+  // comment the provider or a read-only conversation won't take.
+  const draftRidesStateChange =
+    canComment && conversationHold.composer === null && !!compose.value.trim();
+  // A riding draft waits for a stage in flight, like Comment does.
+  const rideHold =
+    draftRidesStateChange && attachments.attaching ? ATTACHING_REASON : null;
 
   /** Posts the riding draft ahead of a state change. False means the comment
    *  failed and the state change is abandoned: the draft stays put for a retry,
-   *  so a lost note can never be the price of a failed close. */
-  async function postRidingDraft(): Promise<boolean> {
-    if (!draftRidesStateChange) return true;
+   *  so a lost note can never be the price of a failed close. The caller says
+   *  whether the draft rides. */
+  async function postRidingDraft(rides: boolean): Promise<boolean> {
+    if (!rides) return true;
     const body = compose.value.trim();
     const submittedFor = entityKey;
+    const draftKey = draftKeyFor("pr-comment", submittedFor);
+    const ticket = beginAttachmentPost(
+      draftKey,
+      body,
+      hostedImagesFor(mentions.refs?.repoPath, mentions.ghHost) !== undefined,
+    );
     try {
-      await comment.mutateAsync({
+      const outcome = await comment.mutateAsync({
         number,
         body,
         author: forge.data?.login ?? "You",
+        attachments: ticket?.refs,
+        postToken: ticket?.token,
       });
-      // Only a landed comment clears the draft.
-      compose.clearFor(submittedFor);
+      // Only a landed comment clears the draft; images it posted without stay.
+      const failed = landCommentPost(draftKey, ticket, body, outcome);
+      if (failed !== null) compose.setFor(submittedFor, () => failed);
+      else compose.clearFor(submittedFor);
       return true;
     } catch (e) {
+      failCommentPost(ticket);
+      latchIfArchived(submittedFor, e);
       onError(e);
       return false;
     }
@@ -2128,105 +2923,167 @@ export function RemotePrView({
   async function doClose() {
     // Re-checked in the handler: the footer disables on the same hold, but a
     // click can land across a selection switch before the disable repaints.
-    if (busy || detailsStale || triageBlocked) return;
+    if (busy || detailsStale || triageBlocked || rideHold !== null) return;
     // `closePr` follows the live repo once the awaits below have run.
     const closeIn = repoPath;
     // Captured before the await: posting clears the draft, and the error arm
     // below has to know a comment already went out.
     const withComment = draftRidesStateChange;
-    // Ahead of the riding draft: a cancelled confirm must leave the comment
-    // unposted.
-    const ok = await useConfirm.getState().ask({
-      title: `Close ${prNoun} #${number}?`,
-      body: `Everyone watching is notified and the ${prNoun} leaves the open list. Reopening puts it back, but the notification can't be unsent.${
-        withComment ? " Your draft posts as a comment first." : ""
-      }`,
-      confirmLabel: withComment ? "Close with comment" : `Close ${prNoun}`,
-      holdOffline: true,
-    });
-    // Ahead of the riding draft too: a close refused offline posts nothing.
-    if (!ok || refuseWhileOffline()) return;
-    // The riding post follows the live repo too, so a switch under the prompt
-    // sends neither write.
-    if (
-      refuseIfSwitched(
-        closeIn,
-        withComment ? "nothing was posted or closed" : "nothing was closed",
-      )
-    )
-      return;
-    // Again below the riding post: the connection can drop while it runs, and a
-    // comment that went out is named in the refusal.
-    if (!(await postRidingDraft())) return;
-    if (refuseWhileOffline(withComment ? RIDING_COMMENT_CLOSE_HELD : undefined))
-      return;
-    if (
-      withComment &&
-      refuseIfSwitched(
-        closeIn,
-        `your comment was posted, but the ${prNoun} wasn't closed`,
-        "before the close started",
-      )
-    )
-      return;
-    try {
-      await closePr.mutateAsync({ number, lens });
-      // The riding comment posts without the "Comment added" toast the ordinary
-      // submit gets, so the confirmation here has to account for both writes.
-      toast.success(
-        withComment
-          ? `Closed #${number} and posted your comment`
-          : `Closed #${number}`,
-      );
-    } catch (e) {
-      if (withComment)
-        toastErrorWithNote(
-          e,
-          "Your comment was posted, but closing failed — try Close again.",
+    // Whether the draft actually rides, settled after the confirm: the
+    // conversation can go read-only while it is open.
+    let rides = false;
+    const closeFor = entityKey;
+    // `run` reads focus ownership before the confirm dialog takes focus: only a
+    // close fired from inside the footer may move focus when the footer swaps.
+    await footerFocus.run({
+      footer: openFooterRef.current,
+      target: "reopen",
+      key: closeFor,
+      prepare: async () => {
+        // Ahead of the riding draft: a cancelled confirm must leave the comment
+        // unposted.
+        const ok = await useConfirm.getState().ask({
+          title: `Close ${prNoun} #${number}?`,
+          body: `Everyone watching is notified and the ${prNoun} leaves the open list. Reopening puts it back, but the notification can't be unsent.${
+            withComment ? " Your draft posts as a comment first." : ""
+          }`,
+          confirmLabel: withComment ? "Close with comment" : `Close ${prNoun}`,
+          holdOffline: true,
+        });
+        // Ahead of the riding draft too: a close refused offline posts nothing.
+        if (!ok || refuseWhileOffline()) return false;
+        // The riding post follows the live repo too, so a switch under the
+        // prompt sends neither write.
+        if (
+          refuseIfSwitched(
+            closeIn,
+            withComment ? "nothing was posted or closed" : "nothing was closed",
+          )
+        )
+          return false;
+        // The riding post goes through the hook's live lens, so a selection
+        // moved under the prompt would post to another PR.
+        if (withComment && !liveHold.isOn(closeFor)) {
+          toast.warning(
+            `#${number} wasn't closed because another ${prNoun} was opened while the prompt was up. Nothing was posted. Your draft is kept.`,
+          );
+          return false;
+        }
+        // The user confirmed a close WITH the comment; closing without it is a
+        // different action, so a hold that landed under the confirm closes
+        // nothing and keeps the draft.
+        const live = liveHold.read(closeFor);
+        const heldNow = live ? live.composer : conversationHold.composer;
+        if (withComment && heldNow !== null) {
+          toast.warning(closeWithheldMessage(number, heldNow));
+          return false;
+        }
+        rides = withComment;
+        // Again below the riding post: the connection can drop while it runs,
+        // and a comment that went out is named in the refusal.
+        if (!(await postRidingDraft(rides))) return false;
+        if (refuseWhileOffline(rides ? RIDING_COMMENT_CLOSE_HELD : undefined))
+          return false;
+        if (
+          rides &&
+          refuseIfSwitched(
+            closeIn,
+            `your comment was posted, but the ${prNoun} wasn't closed`,
+            "before the close started",
+          )
+        )
+          return false;
+        return true;
+      },
+      write: async () => {
+        await closePr.mutateAsync({ number, lens });
+        // The riding comment posts without the "Comment added" toast the
+        // ordinary submit gets, so the confirmation has to account for both.
+        toast.success(
+          rides
+            ? `Closed #${number} and posted your comment`
+            : `Closed #${number}`,
         );
-      else onError(e);
-    }
+      },
+      onWriteError: (e) => {
+        if (rides)
+          toastErrorWithNote(
+            e,
+            "Your comment was posted, but closing failed — try Close again.",
+          );
+        else onError(e);
+      },
+    });
   }
 
   async function doReopen() {
-    if (busy || detailsStale || triageBlocked) return;
+    if (busy || detailsStale || triageBlocked || rideHold !== null) return;
     // `reopenPr` follows the live repo once the riding post has run.
     const reopenIn = repoPath;
     const withComment = draftRidesStateChange;
-    if (!(await postRidingDraft())) return;
-    if (
-      withComment &&
-      refuseIfSwitched(
-        reopenIn,
-        `your comment was posted, but the ${prNoun} wasn't reopened`,
-        "before the reopen started",
-      )
-    )
-      return;
-    try {
-      await reopenPr.mutateAsync({ number, lens });
-      toast.success(
-        withComment
-          ? `Reopened #${number} and posted your comment`
-          : `Reopened #${number}`,
-      );
-    } catch (e) {
-      if (withComment)
-        toastErrorWithNote(
-          e,
-          "Your comment was posted, but reopening failed — try Reopen again.",
+    await footerFocus.run({
+      footer: reopenFooterRef.current,
+      target: "close",
+      key: entityKey,
+      prepare: async () => {
+        if (!(await postRidingDraft(withComment))) return false;
+        if (
+          withComment &&
+          refuseIfSwitched(
+            reopenIn,
+            `your comment was posted, but the ${prNoun} wasn't reopened`,
+            "before the reopen started",
+          )
+        )
+          return false;
+        return true;
+      },
+      write: async () => {
+        await reopenPr.mutateAsync({ number, lens });
+        toast.success(
+          withComment
+            ? `Reopened #${number} and posted your comment`
+            : `Reopened #${number}`,
         );
-      else onError(e);
-    }
+      },
+      onWriteError: (e) => {
+        if (withComment)
+          toastErrorWithNote(
+            e,
+            "Your comment was posted, but reopening failed — try Reopen again.",
+          );
+        else onError(e);
+      },
+    });
   }
 
   async function confirmMerge() {
+    // A press on a dialog still animating out after a switch to another PR
+    // would merge that PR: only an open dialog's live session merges.
+    if (!mergeOpen || mergeSession === null) return;
     // The dialog can sit open across a disconnect; its confirm holds on the same
     // verdict, and this refuses a press that lands before the hold repaints.
     if (refuseWhileOffline()) return;
-    // GitLab stale-view guard: the head sha the user is looking at (the same oid
-    // the AI-review path uses). GitLab 409s if the head moved; GitHub ignores it.
-    const sha = pr ? prHeadSha(pr) : undefined;
+    // The dialog's holds re-read at the press, for a pull request that stopped
+    // being open, a rule or a lost head that lands before the hold repaints.
+    if (mergeNotOpen || mergeGuardMissing || mergeMethodHold !== undefined)
+      return;
+    // An emptied title holds the confirm; this refuses a press or chord that
+    // lands before the hold repaints. The message is read before any await.
+    if (mergeMessageHold(mergeDraft.rows, mergeDraft.plan) !== null) return;
+    const { squashMessage, mergeMessage } = mergeMessagesToSend(
+      mergeDraft.rows,
+      mergeDraft.plan,
+    );
+    const edited = squashMessage !== undefined || mergeMessage !== undefined;
+    const session = mergeSession;
+    setMergeFailure(null);
+    // Stale-view guard: the head sha the user is looking at (the same oid the
+    // AI-review path uses), which the forge refuses once the head moved. An
+    // edited message binds to the head its defaults were read at instead, so it
+    // never lands on commits it doesn't describe.
+    const viewSha = pr ? prHeadSha(pr) : undefined;
+    const sha = edited ? (planHeadSha(mergeDraft.plan) ?? viewSha) : viewSha;
     // The checkbox is hidden/disabled for a default or rule-protected head, but
     // force the flag false here too so a stale `true` can't reach the forge.
     const deleteHead = deleteBranch && !headIsDefault && !headDeletionBlocked;
@@ -2237,6 +3094,16 @@ export function RemotePrView({
     const closeDialogIfStillHere = () => {
       if (startedFor === entityKeyRef.current) setMergeOpen(false);
     };
+    // A failure that carried an edit keeps the text: on the session it started
+    // in, the dialog stays (or, closed mid-flight, reopens with it); a newer
+    // session gets the toast alone. An unedited failure closes as before. The
+    // defaults read pauses while the merge is pending and has no staleTime, so a
+    // kept dialog reads them again at the settle and a retry binds to that head.
+    const afterFailedMerge = (e: unknown) => {
+      if (!edited) closeDialogIfStillHere();
+      else if (session !== null && session === mergeSessionRef.current)
+        setMergeFailure({ session, text: presentError(e).summary });
+    };
     if (mergeAuto) {
       // Arm merge-when-pipeline-succeeds instead of merging now (GitLab-only).
       try {
@@ -2246,6 +3113,8 @@ export function RemotePrView({
           strategy: mergeStrategy,
           deleteBranch: deleteHead,
           sha,
+          squashMessage,
+          mergeMessage,
         });
         closeDialogIfStillHere();
         toast.success(
@@ -2253,7 +3122,7 @@ export function RemotePrView({
         );
       } catch (e) {
         onError(e);
-        closeDialogIfStillHere();
+        afterFailedMerge(e);
       }
       return;
     }
@@ -2265,6 +3134,8 @@ export function RemotePrView({
         strategy: mergeStrategy,
         deleteBranch: deleteHead,
         sha,
+        squashMessage,
+        mergeMessage,
       });
       // A queued merge was accepted but hasn't landed, so announce the state
       // once — mirroring the auto-merge arm — instead of a "Merged" success
@@ -2303,7 +3174,7 @@ export function RemotePrView({
             blockedMergeLine(blockedRequirements, blockedApprovals),
         );
       else onError(e);
-      closeDialogIfStillHere();
+      afterFailedMerge(e);
     }
   }
 
@@ -2357,24 +3228,63 @@ export function RemotePrView({
     pr != null &&
     defaultBranch.data != null &&
     pr.headRefName === defaultBranch.data;
-  const headDeletionBlocked =
-    pr != null && isDeletionBlocked(rulesConfig, pr.headRefName);
-  // Branch rules load async, so `headDeletionBlocked` can flip true after the user
-  // already ticked "delete branch" — drop the choice then. The dialog's own `checked`
-  // override already keeps the render correct; this keeps the underlying state honest
-  // (it can't linger stale-true behind the now-disabled checkbox).
+  // An agent-session head is never deleted (Resume needs it), whatever the rules say.
+  const headDeletionBlock = ((): DeleteBranchBlock | null => {
+    if (pr == null) return null;
+    if (isSessionBranchName(pr.headRefName)) return "session";
+    return isDeletionBlocked(rulesConfig, pr.headRefName) ? "rule" : null;
+  })();
+  const headDeletionBlocked = headDeletionBlock !== null;
+  // Rules and the default branch answer after the open, so either guard can turn on
+  // over a tick: drop it then, so no stale true lingers behind a disabled or hidden
+  // box and a later answer that lifts the guard finds it unticked.
   useEffect(() => {
-    if (headDeletionBlocked) setDeleteBranch(false);
-  }, [headDeletionBlocked]);
+    if (headDeletionBlocked || headIsDefault) setDeleteBranch(false);
+  }, [headDeletionBlocked, headIsDefault]);
   const fileSections = useMemo(
-    () => splitUnifiedDiff(prDiff.data ?? ""),
+    () => splitUnifiedDiff(prDiff.data ?? "", { joinTypechanges: true }),
     [prDiff.data],
   );
-  // The pane keeps rendering the previous PR's diff through a switch, so its lines
-  // can belong to another PR than the `number` a new thread would be created under.
-  // Both reads key on shownNumber but settle independently, and showsLoadingFrame
-  // hides the details placeholder only in the hold's loading phase.
-  const diffStale = detailsPlaceholder || prDiff.isPlaceholderData;
+  // Another record's diff or details: the pane's lines are not this pull request's.
+  const diffStale =
+    detailsPlaceholder || prDiff.placeholderOf === "otherRecord";
+  // This pull request's diff, read at a head the details no longer name.
+  const diffHeadPending = !diffStale && prDiff.placeholderOf === "olderHead";
+  // Either: the revs the details name are not the painted text's.
+  const diffNotOwn = diffStale || diffHeadPending;
+  // An older head outranks a moved answer under check, which holds on the
+  // pane's own arm (loading, failed or offline) with or without this key's
+  // text; an unproven diff, or a target naming no full head, holds on its own
+  // reason.
+  const headPending: HeadPendingKind | null = (() => {
+    switch (true) {
+      case diffHeadPending && !prDiff.headUnproven && !prDiff.headUnnamed:
+        return headPendingKind(prDiff);
+      case !diffStale && prDiff.headChecking:
+        return headPendingKind(prDiff);
+      default:
+        return null;
+    }
+  })();
+  // Until this target's own read answers, nothing proved its head, whatever
+  // placeholder is painted (another pull request's diff included): the cold
+  // arm holds from the moment this record's details name the target.
+  const headCold: HeadPendingKind | null =
+    headPending === null && prDiff.headProving ? headPendingKind(prDiff) : null;
+  // A target with no full head is this record's own (the details name it only
+  // when they are), so it holds over any painted placeholder.
+  const headUnproven =
+    prDiff.headUnnamed || (!diffStale && prDiff.headUnproven);
+  // The Files tab's whole-file reads: the rendered pull request's merge base
+  // and head. Read only on that tab, and never for a placeholder's head.
+  const diffTarget = pr ? prDiffTarget(pr) : null;
+  const contentRevs = usePrContentRevs(
+    repoPath,
+    shownNumber,
+    lens,
+    diffTarget,
+    section === "files" && !detailsPlaceholder,
+  );
   // No binary flag from a previous PR's placeholder diff or details.
   const binaryPaths = useMemo(
     () =>
@@ -2402,14 +3312,26 @@ export function RemotePrView({
     setMergeAuto(false);
     setMergeStrategy("merge");
     setDeleteBranch(false);
+    mergeDraft.reset();
+    setMergeFailure(null);
+    setMergeSession(null);
     edit.setOpen(false);
   };
+  // The tree of a takeover left by a PR switch, whose AI walk and prefilter
+  // the effect below retires: a store write can't run during render.
+  const [leftResolve, setLeftResolve] = useState<string | null>(null);
   if (entityKey !== lastEntity) {
     setLastEntity(entityKey);
     // The conflict-resolution takeover too, held or not.
+    if (resolve) setLeftResolve(resolve.worktreePath);
     setResolve(null);
     closePerPrDialogs();
   }
+  useEffect(() => {
+    if (leftResolve === null) return;
+    useConflictResolve.getState().retire(leftResolve);
+    setLeftResolve(null);
+  }, [leftResolve]);
   // The edit dialog's in-flight generation belongs to the PR it was started on; the
   // cancel is imperative, so it rides an effect rather than the block above.
   useCancelOnIdentityChange(entityKey, prGen.cancel);
@@ -2422,16 +3344,93 @@ export function RemotePrView({
     setSelectedCommitOid(null);
     closePerPrDialogs();
   }
-  // Default to the first changed file until the user picks one.
-  const effectivePath =
-    selectedPath && pr?.files.some((f) => f.path === selectedPath)
-      ? selectedPath
-      : (pr?.files[0]?.path ?? null);
+  // The open file feeds the diff and the composer as well as the rail. `settled`
+  // leaves out the hold: a held PR's details are its own, and counting the hold
+  // would move its open file onto `files[0]` while it is held.
+  const openPathRef = useRef<string | null>(null);
+  const fileFilter = useFileListFilter({
+    ...FILE_FILTER_SURFACES["pr-files"],
+    files: pr?.files ?? [],
+    settled: pr !== undefined && !detailsPlaceholder,
+    picked: selectedPath,
+    onPick: (path) => {
+      if (path !== openPathRef.current)
+        useUiStore.getState().noteUserInteraction();
+      setSelectedPath(path);
+    },
+  });
+  useLayoutEffect(() => {
+    openPathRef.current = fileFilter.openPath;
+  }, [fileFilter.openPath]);
+  const effectivePath = fileFilter.openPath;
 
   // GitLab's merge sends a stale-view `sha` guard sourced from the forge-reported head.
   // Without one we can't guard, so GitLab disables Merge rather than merge unguarded on
-  // an irreversible op; reloading refetches the head. GitHub has no guard, so it's exempt.
+  // an irreversible op; reloading refetches the head. GitHub sends a head only
+  // beside an edited message and refuses an edited one when none is known, so this
+  // hold is GitLab's.
   const mergeGuardMissing = provider === "gitlab" && pr != null && !pr.headSha;
+  // A pull request merged or closed elsewhere holds the open dialog's confirm,
+  // outranking the guard and method holds it makes moot.
+  const mergeNotOpen = pr != null && pr.state !== "OPEN";
+  // The open dialog's method, gated as its menu item is (GitHub, merging now): a
+  // setting or branch rule that lands while it is open holds its confirm.
+  const mergeMethodHold = (() => {
+    if (
+      pr == null ||
+      mergeAuto ||
+      provider === "gitlab" ||
+      provider === "bitbucket" ||
+      mergeStrategy === "fast_forward"
+    )
+      return undefined;
+    if (isServerMergeDisabled(pr, mergeStrategy))
+      return MERGE_METHOD_SETTINGS_REASON;
+    if (!isMergeMethodAllowed(rulesConfig, pr.baseRefName, mergeStrategy))
+      return MERGE_METHOD_RULE_REASON;
+    return undefined;
+  })();
+  const mergeDialogHold = (() => {
+    switch (true) {
+      case offlineHold !== undefined:
+        return offlineHold;
+      case mergeNotOpen:
+        return mergeNotOpenReason(pr?.state ?? "", prNoun);
+      case mergeGuardMissing:
+        return MERGE_GUARD_MISSING_REASON;
+      default:
+        return mergeMethodHold;
+    }
+  })();
+  // While the dialog is open, a moved head re-reads its defaults: the rows'
+  // untouched fields follow the new head's default, and an edited merge binds to
+  // it. Keyed per PR, so a switch (which closes the dialog) never counts as a move.
+  const mergeHeadSha = pr ? prHeadSha(pr) : undefined;
+  const mergeHeadSeen = useRef({ key: entityKey, sha: mergeHeadSha });
+  useEffect(() => {
+    const seen = mergeHeadSeen.current;
+    mergeHeadSeen.current = { key: entityKey, sha: mergeHeadSha };
+    if (!mergeOpen || seen.key !== entityKey || seen.sha === mergeHeadSha)
+      return;
+    void queryClient.invalidateQueries({
+      queryKey: mergeMessageDefaultsOptions(
+        repoPath,
+        number,
+        mergeStrategy,
+        lens,
+      ).queryKey,
+      exact: true,
+    });
+  }, [
+    entityKey,
+    mergeHeadSha,
+    mergeOpen,
+    queryClient,
+    repoPath,
+    number,
+    mergeStrategy,
+    lens,
+  ]);
 
   // GitHub-only: when every one of the three merge methods is disabled by the repo's
   // settings or by a GitDesktop branch rule, a menu of all-disabled items is useless
@@ -2475,6 +3474,15 @@ export function RemotePrView({
   // something to report — someone approved, or a GitLab Premium project requires
   // N approvals.
   const approval = approvals.data;
+  // Approving and requesting changes post a verdict on the head the forge names
+  // when it lands, so they hold like Submit review; revoking either vouches for
+  // no diff and stays free.
+  const approveHeadHold = approval?.viewerHasApproved
+    ? null
+    : submitReviewHeadHold(headPending, headCold, headUnproven, prNoun);
+  const requestChangesHeadHold = approval?.viewerRequestedChanges
+    ? null
+    : submitReviewHeadHold(headPending, headCold, headUnproven, prNoun);
   const approvalNote =
     approval &&
     (approval.approvalsRequired > 0 || approval.approvedBy.length > 0)
@@ -2499,7 +3507,9 @@ export function RemotePrView({
       case commentPending:
         return pendingWriteReason(
           writePaused("comment"),
-          COMMENT_POST_PENDING_REASON,
+          attachments.posting > 0
+            ? uploadingReason(attachments.posting, "posting")
+            : COMMENT_POST_PENDING_REASON,
         );
       case mergePending:
         return pendingWriteReason(
@@ -2570,15 +3580,16 @@ export function RemotePrView({
   // anchors, so the handoff waits for that sub-tab too — the hinted tab arrives
   // through `pendingPrSection` in its own commit.
   //
-  // The request is consumed only once the feed it scrolls in is MOUNTED: the
-  // feed's own readiness (`feedReady`), so no row lands above the target after
-  // the one attempt, and never under a placeholder, a hold or a resolve takeover.
+  // The request is consumed only once the feed's reads have answered NOW
+  // (`feedAnswered`, never the mount latch, which stays open while a retried
+  // read is pending), so no row lands above the target after the one attempt,
+  // and never under a placeholder, a hold or a resolve takeover.
   // Retained content counts: a failed refresh keeps rendering it.
   const revealInputsSettled =
     (details.isSuccess || (details.isError && details.data !== undefined)) &&
     !detailsStale &&
     !resolve &&
-    feedReady;
+    feedAnswered;
   useEffect(() => {
     if (pendingReviewId === null || !isSelectedPr) return;
     if (!revealInputsSettled || section !== "conversation") return;
@@ -2610,15 +3621,12 @@ export function RemotePrView({
     !detailsStale &&
     feedReady;
   const jumpRef = useThreadJumpHotkeys(threadActive);
-  // The palette's route to the comment box. Every term the composer itself is
-  // gated on rides here too, so the action is offered only where there is a box
-  // to focus: a resolve takes the whole view over, and the other sub-tabs have
-  // no composer.
-  useHotkeyAction(
-    "focus-comment",
-    () => composerRef.current?.focus(),
-    threadActive && canComment,
-  );
+  // Every term the composer itself is gated on rides here too.
+  useFocusCommentAction(() => composerRef.current?.focus(), {
+    threadActive,
+    canComment,
+    composerHold: conversationHold.composer,
+  });
 
   const detailPane = resolveDetailPane({
     pending: details.isPending,
@@ -2642,6 +3650,11 @@ export function RemotePrView({
     },
     [hostRef],
   );
+  // A landing (mount, or an `<Activity>` show, which replays this setup) takes
+  // focus that was lost: a reveal leaves it on the hidden tab's control.
+  useLayoutEffect(() => {
+    if (focusIsLost()) viewRef.current?.focus({ preventScroll: true });
+  }, []);
   // No answer for the shown PR yet. Its placeholder is never painted here: past the
   // hold it is the PR the hold left, and it would flash back over the new one. A
   // tab arrival that lags the live selection shows this frame too, never the PR
@@ -2702,8 +3715,72 @@ export function RemotePrView({
       .querySelector<HTMLElement>(`[data-row="${member}"][aria-current="true"]`)
       ?.focus();
   }, [hold.holding, showsLoadingFrame, shownNumber]);
-  // Every arm renders inside the same host and frame, so the frame's focus sink
-  // survives an arm swap and the hold dims whichever arm the held PR showed.
+  // A swap that unmounts the focused node (another PR shown, or an arm change)
+  // would drop focus to <body>; land it on the host. The arms are tested in the
+  // render's own order. Change-only, so a mount never takes focus from elsewhere.
+  const viewArm = (() => {
+    switch (true) {
+      case showsLoadingFrame:
+        return "loading";
+      case detailPane === "offline":
+        return "offline";
+      case detailPane === "error" || !pr:
+        return "error";
+      case Boolean(resolve):
+        return "resolve";
+      default:
+        return "content";
+    }
+  })();
+  const viewFrame = `${viewArm}:${hold.shownKey}`;
+  const lastViewFrame = useRef(viewFrame);
+  useLayoutEffect(() => {
+    if (lastViewFrame.current === viewFrame) return;
+    lastViewFrame.current = viewFrame;
+    if (document.activeElement === document.body)
+      viewRef.current?.focus({ preventScroll: true });
+  }, [viewFrame]);
+  // A files read with nothing to draw: the Files tab shows its notice alone.
+  const filesMissing =
+    pr !== undefined && pr.filesUnknown && pr.files.length === 0;
+  // With no file rows the pane is absent, so the tab shows a failed diff's
+  // Retry itself; otherwise the pane does (`diffFailedNoSlot`).
+  const diffFailedUnshown =
+    section === "files" && filesMissing && refreshFailed(prDiff);
+  const filesRailShown =
+    section === "files" &&
+    !showsLoadingFrame &&
+    pr !== undefined &&
+    !filesMissing;
+  // No diff loaded means no file diff: an empty section synthesized from the
+  // missing text would render as "No changes to show" through a cold outage.
+  // A placeholder (an older head's diff, or another record's) without the
+  // file's section says nothing about it either, so the slot shows its read.
+  const fileSection = effectivePath
+    ? fileSections.get(effectivePath)
+    : undefined;
+  const fileDiff =
+    effectivePath &&
+    prDiff.data !== undefined &&
+    (fileSection !== undefined || !prDiff.isPlaceholderData)
+      ? {
+          filePath: effectivePath,
+          text: fileSection ?? "",
+          isBinary: sectionIsBinary(fileSection ?? ""),
+          isTruncated: false,
+        }
+      : undefined;
+
+  // A failed diff read whose selected slot has nothing to draw (no text, an
+  // older text without that file, or no file to select) shows its Retry in
+  // place of the slot; a slot the older text can draw keeps it and its Retry.
+  const diffFailedNoSlot = refreshFailed(prDiff) && fileDiff === undefined;
+  const diffRetry = useDiffRetryOwner(
+    diffFailedUnshown || (filesRailShown && diffFailedNoSlot),
+  );
+  // Every arm but the resolve view renders inside the same host and frame, so the
+  // frame's focus sink survives an arm swap and the hold dims whichever arm the
+  // held PR showed. The resolve view replaces the sections: host node, no frame.
   const framed = (content: ReactNode) => (
     <div
       ref={setHostNode}
@@ -2711,6 +3788,12 @@ export function RemotePrView({
       className="flex h-full flex-col outline-none"
       {...heldParentProps(hold.holding)}
     >
+      {/* Busy only during a hold, whose inert frame blocks edits through the field;
+          a refresh of the held PR can still change the count. */}
+      <DetailRailFilterStatus
+        filter={fileFilter.rail}
+        blank={!filesRailShown}
+      />
       <HeldFrame
         holding={hold.holding}
         className="flex h-full min-h-0 flex-col"
@@ -2736,6 +3819,27 @@ export function RemotePrView({
   const reopenFooterRef = useRef<HTMLDivElement>(null);
   useToastClearance(openFooterRef, loadedViewPainted && openFooterShown);
   useToastClearance(reopenFooterRef, loadedViewPainted && reopenFooterShown);
+  // The split Checkout's gate (open PR, write access, loaded header painted),
+  // so the palette opens the worktree popover only where its control stands.
+  const worktreeCheckout = useRef<PrWorktreeCheckoutHandle>(null);
+  useHotkeyAction(
+    "pr-checkout-worktree",
+    () => worktreeCheckout.current?.openFromPalette(),
+    isSelectedPr &&
+      !detailsStale &&
+      loadedViewPainted &&
+      pr?.state === "OPEN" &&
+      canCheckout,
+  );
+  const closeButtonRef = useRef<HTMLButtonElement>(null);
+  const reopenButtonRef = useRef<HTMLButtonElement>(null);
+  const footerFocus = useFooterFocusSwap({
+    entityKey,
+    closeShown: loadedViewPainted && openFooterShown,
+    reopenShown: loadedViewPainted && reopenFooterShown,
+    closeRef: closeButtonRef,
+    reopenRef: reopenButtonRef,
+  });
   if (showsLoadingFrame) {
     // The loaded header's controls, held where they will stand and gated on the
     // list row's state as the loaded ones are on the PR's. With no cached row an
@@ -2750,25 +3854,33 @@ export function RemotePrView({
         number={row?.number ?? number}
         actions={
           <>
-            {rowOpen &&
-              canWrite &&
-              (row !== undefined &&
-              repoStatus.data?.branch?.name === row.headRefName ? (
-                <span className="inline-flex h-6 shrink-0 items-center gap-1 border border-border bg-background pr-2 pl-1.5 text-xs font-medium whitespace-nowrap text-muted-foreground">
-                  <CheckCircleIcon className="size-3" aria-hidden />
-                  Checked out
-                </span>
-              ) : (
-                <DisabledReasonButton
-                  variant="outline"
-                  size="xs"
-                  disabled
+            {rowOpen && canCheckout && (
+              <span className={CHECKOUT_SPLIT_CLASS}>
+                {/* The row carries no head owner, so only a known non-fork
+                    may claim the chip here; the loaded header decides forks. */}
+                {row?.crossRepository === false &&
+                repoStatus.data?.branch?.name === row.headRefName ? (
+                  <span className="inline-flex h-6 shrink-0 items-center gap-1 border border-border bg-background pr-2 pl-1.5 text-xs font-medium whitespace-nowrap text-muted-foreground">
+                    <CheckCircleIcon className="size-3" aria-hidden />
+                    Checked out
+                  </span>
+                ) : (
+                  <DisabledReasonButton
+                    variant="outline"
+                    size="xs"
+                    disabled
+                    reason={PR_SWITCH_LOADING_REASON}
+                  >
+                    <GitBranchIcon data-icon="inline-start" />
+                    Checkout
+                  </DisabledReasonButton>
+                )}
+                <HeldCheckoutCaret
+                  number={row?.number ?? number}
                   reason={PR_SWITCH_LOADING_REASON}
-                >
-                  <GitBranchIcon data-icon="inline-start" />
-                  Checkout
-                </DisabledReasonButton>
-              ))}
+                />
+              </span>
+            )}
             {rowOpen && canEdit && (
               <DisabledReasonButton
                 variant="outline"
@@ -2787,7 +3899,7 @@ export function RemotePrView({
               reason={PR_SWITCH_LOADING_REASON}
             >
               <ArrowSquareOutIcon data-icon="inline-start" />
-              {remoteLabel}
+              {hostName ?? OPEN_IN_BROWSER}
             </DisabledReasonButton>
           </>
         }
@@ -2801,7 +3913,9 @@ export function RemotePrView({
           ) : (
             <>
               <Badge variant={rowOpen ? "default" : "secondary"}>
-                {row.isDraft ? "Draft" : row.state.toLowerCase()}
+                {row.isDraft && row.state === "OPEN"
+                  ? "Draft"
+                  : prStateWord(row.state)}
               </Badge>
               {author ? (
                 <ForgeUserAvatar login={author} ghHost={ghHost} decorative />
@@ -2852,6 +3966,10 @@ export function RemotePrView({
               busy
               disabled
               reason={PR_SWITCH_LOADING_REASON}
+              hostedImages={hostedImagesFor(
+                mentions.refs?.repoPath,
+                mentions.ghHost,
+              )}
             />
           ) : null
         }
@@ -2867,10 +3985,10 @@ export function RemotePrView({
   if (detailPane === "error" || !pr) {
     // Offline, deleted, access lost — the class isn't knowable here, so the headline
     // claims only what is: which host the read was aimed at. Naming one class would
-    // demote the true reason to the summary beneath. The host goes unnamed when its
-    // own probe hasn't answered, rather than guessed.
-    const loadFailed = provider
-      ? `Couldn't load this ${prNoun} from ${remoteLabel}.`
+    // demote the true reason to the summary beneath. The host goes unnamed when
+    // neither its probe nor a saved provider names it.
+    const loadFailed = shown
+      ? `Couldn't load this ${prNoun} from ${hostName}.`
       : `Couldn't load this ${prNoun} from the remote.`;
     const errorSummary = details.error
       ? presentError(details.error).summary
@@ -2916,28 +4034,51 @@ export function RemotePrView({
   // No tracker ⇒ no chips, open the raw body. `prForGen` aliases the narrowed `pr`
   // because TS doesn't carry the outer `!pr` guard into these hoisted closures.
   const prForGen = pr;
+  /** A partial save's read-back as the edit field's text, leaving the chips
+   *  alone: they composed its trailing block and hold every change made since.
+   *  Block lines the submitted text itself ended with stay in the text. */
+  function partialSaveText(stored: string, submitted: string): string {
+    if (blockCluster === "native") {
+      const typed = splitBodyRefBlock(submitted, "native").refs.map((r) =>
+        r.keyword === "closes"
+          ? `Closes #${r.number}`
+          : `Relates to #${r.number}`,
+      );
+      return withRefLines(splitBodyRefBlock(stored, "native").text, typed);
+    }
+    if (blockCluster === "jira") {
+      const typed = splitBodyRefBlock(submitted, "jira").jiraRefs.map(
+        (key) => `Relates to ${key}`,
+      );
+      return withRefLines(splitBodyRefBlock(stored, "jira").text, typed);
+    }
+    return stored;
+  }
   function openEditWithChips() {
     // Every seed below is read off the rendered PR, which is the previous one
     // during a switch — an edit opened then would carry its title and body.
     if (detailsStale) return;
+    // A kept draft (its save running, or failed while closed) keeps its base
+    // pick and chips with its text.
+    if (edit.resumeEdit()) return;
     // Seed the base picker from the PR as it stands, so a re-open never carries
     // a previous session's unsaved pick.
     setEditBase(prForGen.baseRefName);
-    if (canLinkIssues) {
-      // Native active: numeric refs → chips; any trailing Jira line rides back in
-      // `text` so an unedited save can't drop it.
-      const { text, refs } = splitBodyRefBlock(prForGen.body, "native");
-      edit.openEdit({ title: prForGen.title, body: text });
-      resetLinkedIssues(refs);
-    } else if (canJiraMention) {
-      // Jira active: mention keys → chips; any trailing numeric line rides back in
-      // `text` (mirror preservation).
-      const { text, jiraRefs } = splitBodyRefBlock(prForGen.body, "jira");
-      edit.openEdit({ title: prForGen.title, body: text });
-      resetJiraChips(jiraRefs);
-    } else {
-      edit.openEdit({ title: prForGen.title, body: prForGen.body });
-    }
+    setSavedEditBase(null);
+    // The seed splits under the live cluster. The other cluster starts empty,
+    // so one turning on later shows no chip an earlier session picked.
+    const parts = editBodyParts(prForGen.body, activeCluster);
+    resetLinkedIssues(activeCluster === "native" ? parts.refs : []);
+    resetJiraChips(activeCluster === "jira" ? parts.jiraRefs : []);
+    setEditOwner({ draftKey: editDraftKey, cluster: activeCluster });
+    editFollowRef.current = {
+      draftKey: editDraftKey,
+      base: { seeded: prForGen.baseRefName, seen: prForGen.baseRefName },
+      refsKey: editRefsKey(parts),
+      cluster: activeCluster,
+      chipsTouched: false,
+    };
+    edit.openEdit({ title: prForGen.title, body: parts.text });
   }
 
   // AI title+description generation — shared by the Edit dialog's Generate button
@@ -2949,7 +4090,16 @@ export function RemotePrView({
       // so this works for fork PRs / unfetched head branches.
       async (settings) => {
         const [text, exclude] = await Promise.all([
-          queryClient.ensureQueryData(prDiffOptions(repoPath, number, lens)),
+          queryClient
+            .ensureQueryData(
+              prDiffOptions(
+                repoPath,
+                shownNumber,
+                lens,
+                prDiffTarget(prForGen),
+              ),
+            )
+            .then(prDiffText),
           aiExcludePatterns(repoPath, settings.aiIgnorePatterns),
         ]);
         // The Files tab's own binary verdict, read from the diff just awaited.
@@ -2984,11 +4134,21 @@ export function RemotePrView({
       (d) => {
         edit.form.setFieldValue("title", d.title);
         edit.form.setFieldValue("body", d.body);
+        // Only a cluster on screen takes the model's proposals: the remembered
+        // one's chips are written on Save while nobody can see them. Read live,
+        // since the cluster can go away while the stream runs.
+        const cluster = liveClusterRef.current;
         // Union the model's proposed issue links into the chip cluster (same
         // rules as create — relate-default, dismissed-set, AI sparkle).
-        upsertAiIssues({ closes: d.closes, relates: d.relates });
+        if (cluster === "native") {
+          markEditChipsTouched();
+          upsertAiIssues({ closes: d.closes, relates: d.relates });
+        }
         // Union the model's proposed Jira mentions into the mention cluster.
-        upsertAiJira({ jiraMentions: d.jiraMentions });
+        if (cluster === "jira") {
+          markEditChipsTouched();
+          upsertAiJira({ jiraMentions: d.jiraMentions });
+        }
       },
       // Provider-aware prompt copy; null host → base GitHub wording.
       provider ?? undefined,
@@ -3007,18 +4167,6 @@ export function RemotePrView({
     );
   }
 
-  // No diff loaded means no file diff: an empty section synthesized from the
-  // missing text would render as "No changes to show" through a cold outage.
-  const fileDiff =
-    effectivePath && prDiff.data !== undefined
-      ? {
-          filePath: effectivePath,
-          text: fileSections.get(effectivePath) ?? "",
-          isBinary: sectionIsBinary(fileSections.get(effectivePath) ?? ""),
-          isTruncated: false,
-        }
-      : undefined;
-
   // A file's unified-diff section by path, so the in-diff thread cards (Files tab)
   // and the Conversation suggestion threads can synthesize a hunk on hunk-less
   // providers (GitLab/Bitbucket) to gain the Apply affordance.
@@ -3032,7 +4180,7 @@ export function RemotePrView({
     canCreateThread && effectivePath && !diffStale
       ? {
           enabled: true,
-          render: ({ side, line, fromLine, onClose }) => (
+          render: ({ side, line, fromLine, onClose, rowsBehind }) => (
             <ReviewComposer
               repoPath={repoPath}
               number={shownNumber}
@@ -3046,6 +4194,10 @@ export function RemotePrView({
               canCreateThread={canCreateThread}
               lens={lens}
               onClose={onClose}
+              headPending={headPending}
+              headCold={headCold}
+              headUnproven={headUnproven}
+              rowsBehind={rowsBehind}
             />
           ),
         }
@@ -3095,26 +4247,37 @@ export function RemotePrView({
   // list filters these out to avoid a duplicate pending+completed chip. GitHub never
   // overlaps (its completed reviewers have already left `pr.reviewers`).
   const completedLogins = new Set(completedReviewers.map((c) => c.login));
-  async function saveCommentEdit(commentId: string, body: string) {
+  // Resolves whether the edit saved: Thread keeps its editor open on `false`.
+  async function saveCommentEdit(
+    commentId: string,
+    body: string,
+  ): Promise<boolean> {
     // The comment id is the rendered PR's while the write addresses `number` —
     // GitLab routes by both, so a mismatched pair edits nothing it showed.
-    if (detailsStale) return;
+    if (detailsStale) return false;
     try {
       await editComment.mutateAsync({ number, commentId, body });
       toast.success("Comment updated");
+      return true;
     } catch (e) {
       onError(e);
+      return false;
     }
   }
 
-  async function saveThreadCommentEdit(commentId: string, body: string) {
+  async function saveThreadCommentEdit(
+    commentId: string,
+    body: string,
+  ): Promise<boolean> {
     // Same pairing as saveCommentEdit, on the review-thread side.
-    if (detailsStale) return;
+    if (detailsStale) return false;
     try {
       await editReviewComment.mutateAsync({ number, commentId, body });
       toast.success("Comment updated");
+      return true;
     } catch (e) {
       onError(e);
+      return false;
     }
   }
 
@@ -3126,8 +4289,10 @@ export function RemotePrView({
     // The subject is the rendered PR's body or one of its comments, while the
     // write and its optimistic patch address `number` — GitLab routes by both, so
     // a mismatched pair awards the wrong note or 404s. The bars disable on the
-    // same flag; this arm is the belt-and-braces behind them.
-    if (detailsStale) return;
+    // same flag; this arm is the belt-and-braces behind them, as it is for a
+    // read-only conversation's hold.
+    if (detailsStale || conversationHold.reactions !== null) return;
+    const sentOn = entityKey;
     try {
       await toggleReactionMutation.mutateAsync({
         reactionsKey: repoKeys.reactions(repoPath, ["pr", lens, number]),
@@ -3138,7 +4303,13 @@ export function RemotePrView({
         active,
       });
     } catch (e) {
-      onError(e);
+      // GitHub's raw permission refusal names a GraphQL mutation; a known hold
+      // explains it, otherwise the neutral sentence names both causes.
+      if (isPrReactionRefusal(e))
+        toast.error(
+          liveHold.read(sentOn)?.reactions ?? PR_REACTION_REFUSED_MESSAGE,
+        );
+      else onError(e);
     }
   }
 
@@ -3181,7 +4352,7 @@ export function RemotePrView({
     }
   }
 
-  async function checkoutHead(headRefName: string) {
+  async function checkoutHead(target: string) {
     // Any checkout in flight refuses another, whichever PR it is for: both write
     // the one working tree. Through a switch the head named here is the rendered
     // PR's while the checkout addresses `number`.
@@ -3191,9 +4362,10 @@ export function RemotePrView({
       toast.info(PROMOTION_BLOCKS_CHECKOUT);
       return;
     }
+    if (refuseWhileOffline()) return;
     try {
-      await checkout.mutateAsync({ number, lens });
-      toast.success(`Checked out ${headRefName}`);
+      await checkout.mutateAsync({ number, lens, provider });
+      toast.success(`Checked out ${target}`);
     } catch (e) {
       onError(e);
     }
@@ -3214,9 +4386,35 @@ export function RemotePrView({
   // the selected one, so nothing it would open lands on the PR that replaces it.
   function openMergeDialog(strategy: MergeStrategy, auto: boolean) {
     if (detailsStale) return;
-    setMergeStrategy(strategy);
-    setDeleteBranch(false);
-    setMergeAuto(auto);
+    // The last session's merge failed with an edit, and this is the same PR,
+    // strategy and auto flag: reopen it with its rows, failure and choices.
+    const kept =
+      mergeFailure !== null &&
+      mergeFailure.session === mergeSession &&
+      mergeStrategy === strategy &&
+      mergeAuto === auto;
+    if (!kept) {
+      setMergeStrategy(strategy);
+      // Decided once at open: a later answer can only drop the tick, never add
+      // one, since a box that flips on while the user reaches for it gets
+      // unticked by the click.
+      setDeleteBranch(
+        mergeDeleteStartsTicked({
+          pref: rulesConfig.deleteHeadAfterMerge,
+          rulesSettled: !rulesSettling,
+          defaultBranchKnown: defaultBranch.data != null,
+          headIsDefault,
+          deletionBlocked: headDeletionBlocked,
+          promotion: promotionKind === "configured",
+          crossRepository: pr?.crossRepository,
+          forgeDeleteFlag: pr?.deleteSourceBranch,
+        }),
+      );
+      setMergeAuto(auto);
+      mergeDraft.reset();
+      setMergeFailure(null);
+      setMergeSession({});
+    }
     setMergeOpen(true);
   }
   function askDeleteComment(commentId: string) {
@@ -3272,22 +4470,29 @@ export function RemotePrView({
   // Finish/Discard in place of the PR's normal sections and footer.
   if (resolve) {
     return (
-      <div className="flex h-full flex-col">
+      <div
+        ref={setHostNode}
+        tabIndex={-1}
+        className="flex h-full flex-col outline-none"
+      >
+        {/* The framed arms' first child too, so leaving this view keeps the
+            status node rather than mounting one that already holds text. */}
+        <DetailRailFilterStatus filter={fileFilter.rail} blank />
         <header className="space-y-2 border-b px-4 py-3">
-          {/* `flex-auto`, not `flex-1`: a basis-0 title never triggers the wrap,
-              so the badge would stay put and the title collapse instead. Growing
-              also replaces the spacer that used to right-align it. */}
-          <div className="flex flex-wrap items-start gap-2">
-            <h2 className="min-w-0 flex-auto text-sm font-medium break-words">
-              {pr.title}{" "}
-              <span className="font-normal text-muted-foreground">
-                #{pr.number}
-              </span>
-            </h2>
+          <DetailTitleRow
+            heading={
+              <>
+                {pr.title}{" "}
+                <span className="font-normal text-muted-foreground">
+                  #{pr.number}
+                </span>
+              </>
+            }
+          >
             <Badge variant="secondary" className="capitalize">
-              {pr.state.toLowerCase()}
+              {prStateWord(pr.state)}
             </Badge>
-          </div>
+          </DetailTitleRow>
           <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
             <span className="font-mono">{pr.headRefName}</span>
             <span>→</span>
@@ -3339,7 +4544,7 @@ export function RemotePrView({
       case pr.isDraft:
         return `Mark the ${prNoun} ready before merging`;
       case mergeGuardMissing:
-        return "Reload to merge — couldn't load the head commit to guard the merge";
+        return MERGE_GUARD_MISSING_REASON;
       case allMergeMethodsBlocked:
         return "No merge method is enabled by both this repository's settings and its branch rules";
       default:
@@ -3365,8 +4570,6 @@ export function RemotePrView({
     paused: details.isPaused,
     onRetry: () => void details.refetch(),
   });
-  // A files read with nothing to draw: the Files tab shows its notice alone.
-  const filesMissing = pr.filesUnknown && pr.files.length === 0;
   // Whether the header's +/- totals are unreadable: always with no rows to show, and
   // with a partial list wherever the provider sums its totals from those rows.
   const totalsUnknown =
@@ -3386,6 +4589,18 @@ export function RemotePrView({
   // Every field prefixes its key: duplicate keys in one children array make React
   // drop the earlier duplicates' unmount, leaking stale rows.
   const metaCells: ReactNode[] = [];
+  const prFacts = {
+    provider,
+    headRefName: pr.headRefName,
+    // gh keys on the PR repository's default branch; `useDefaultBranch` reads
+    // origin's, so another lens, or a read not yet resolved, stays unknown — the
+    // chip then under-claims rather than match against the wrong branch.
+    defaultBranchName:
+      (lens === "origin" ? defaultBranch.data : undefined) ?? null,
+    crossRepository: pr.crossRepository,
+    headRepositoryOwner: pr.headRepositoryOwner,
+  };
+  const checkoutTarget = plainCheckoutTarget(prFacts, pr.number, prNoun);
   if (isOpen && canEditLabels) {
     metaCells.push(
       <LabelsPopover
@@ -3553,54 +4768,71 @@ export function RemotePrView({
         className="shrink-0 border-b px-4 py-1.5"
       />
       <header className="@container/pr-header space-y-2 border-b px-4 py-3">
-        {/* `flex-auto`, not `flex-1`: a basis-0 title never triggers the wrap, so
-            the actions would stay put and the title collapse instead. Growing also
-            replaces the spacer that used to right-align them. */}
-        <div className="flex flex-wrap items-start gap-2">
-          <h2 className="min-w-0 flex-auto text-sm font-medium break-words">
-            {pr.title}{" "}
-            <span className="font-normal text-muted-foreground">
-              #{pr.number}
-            </span>
-          </h2>
-          {isOpen &&
-            canWrite &&
-            (repoStatus.data?.branch?.name === pr.headRefName ? (
-              // A status, not an action — no button role and no tab stop.
-              // role="img" prunes the icon AND the wording, so the label states
-              // the whole thing on its own.
-              <span
-                role="img"
-                aria-label={`Checked out — ${pr.headRefName} is the current branch`}
-                title={`${pr.headRefName} is the current branch`}
-                className="inline-flex h-6 shrink-0 items-center gap-1 border border-border bg-background pr-2 pl-1.5 text-xs font-medium whitespace-nowrap text-muted-foreground"
-              >
-                <CheckCircleIcon className="size-3" aria-hidden />
-                Checked out
+        <DetailTitleRow
+          heading={
+            <>
+              {pr.title}{" "}
+              <span className="font-normal text-muted-foreground">
+                #{pr.number}
               </span>
-            ) : (
-              <DisabledReasonButton
-                variant="outline"
-                size="xs"
-                disabled={runningCheckout !== undefined || detailsPlaceholder}
-                reason={
-                  runningCheckout === undefined
-                    ? staleReason
-                    : checkoutPending || runningCheckout.target == null
-                      ? "Checking out…"
-                      : `Checking out #${runningCheckout.target}…`
-                }
-                onClick={() => void checkoutHead(pr.headRefName)}
-                title={`Check out ${pr.headRefName} locally`}
-              >
-                {checkoutPending ? (
-                  <Spinner data-icon="inline-start" />
-                ) : (
-                  <GitBranchIcon data-icon="inline-start" />
-                )}
-                Checkout
-              </DisabledReasonButton>
-            ))}
+            </>
+          }
+        >
+          {isOpen && canCheckout && (
+            <PrWorktreeCheckout
+              ref={worktreeCheckout}
+              repoPath={repoPath}
+              number={number}
+              lens={lens}
+              prNumber={pr.number}
+              headRefName={pr.headRefName}
+              provider={provider}
+              crossRepository={pr.crossRepository}
+              headRepositoryOwner={pr.headRepositoryOwner}
+              prNoun={prNoun}
+              staleReason={staleReason}
+              runningReason={checkoutRunning}
+              pending={checkoutPending}
+              detailsStale={detailsStale}
+            >
+              {checkedOutNames(prFacts).has(
+                repoStatus.data?.branch?.name ?? "",
+              ) ? (
+                // A status, not an action — no button role and no tab stop.
+                // role="img" prunes the icon AND the wording, so the label
+                // states the whole thing on its own. The caret stays beside it.
+                <span
+                  role="img"
+                  aria-label={`Checked out — ${repoStatus.data?.branch?.name} is the current branch`}
+                  title={`${repoStatus.data?.branch?.name} is the current branch`}
+                  className="inline-flex h-6 shrink-0 items-center gap-1 border border-border bg-background pr-2 pl-1.5 text-xs font-medium whitespace-nowrap text-muted-foreground"
+                >
+                  <CheckCircleIcon className="size-3" aria-hidden />
+                  Checked out
+                </span>
+              ) : (
+                <DisabledReasonButton
+                  variant="outline"
+                  size="xs"
+                  disabled={
+                    runningCheckout !== undefined ||
+                    detailsPlaceholder ||
+                    !!offlineHold
+                  }
+                  reason={checkoutRunning ?? staleReason ?? offlineHold}
+                  onClick={() => void checkoutHead(checkoutTarget)}
+                  title={`Check out ${checkoutTarget} locally`}
+                >
+                  {checkoutPending ? (
+                    <Spinner data-icon="inline-start" />
+                  ) : (
+                    <GitBranchIcon data-icon="inline-start" />
+                  )}
+                  Checkout
+                </DisabledReasonButton>
+              )}
+            </PrWorktreeCheckout>
+          )}
           {isOpen && canEdit && (
             // A natively-disabled Button swallows its own `title`, so the wait
             // needs the reason prop to reach the viewer at all.
@@ -3620,13 +4852,17 @@ export function RemotePrView({
             variant="outline"
             size="xs"
             onClick={() => openUrl(pr.url)}
-            title={`Open this ${prNoun} on ${remoteLabel}`}
+            title={
+              hostName
+                ? `Open this ${prNoun} on ${hostName}`
+                : `Open this ${prNoun} in your browser`
+            }
             className="cursor-pointer"
           >
             <ArrowSquareOutIcon data-icon="inline-start" />
-            {remoteLabel}
+            {hostName ?? OPEN_IN_BROWSER}
           </Button>
-        </div>
+        </DetailTitleRow>
         <JiraRefRow
           repoPath={repoPath}
           sources={[
@@ -3637,8 +4873,18 @@ export function RemotePrView({
         />
         <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
           <Badge variant={pr.state === "OPEN" ? "default" : "secondary"}>
-            {pr.isDraft ? "Draft" : pr.state.toLowerCase()}
+            {pr.isDraft && pr.state === "OPEN"
+              ? "Draft"
+              : prStateWord(pr.state)}
           </Badge>
+          {pr.locked === true && (
+            <Badge variant="secondary">
+              locked
+              {pr.activeLockReason
+                ? ` · ${pr.activeLockReason.replace(/_/g, "-")}`
+                : ""}
+            </Badge>
+          )}
           <AuthorAvatar login={pr.author} avatarUrl={pr.authorAvatarUrl} />
           <span>{displayLogin(pr.author)}</span>
           <span>•</span>
@@ -3703,7 +4949,7 @@ export function RemotePrView({
             repoPath={repoPath}
             number={shownNumber}
             onView={() => {
-              setSection("conversation");
+              pickSection("conversation");
               setTasksScrollFor(hold.shownKey);
             }}
           />
@@ -3789,7 +5035,7 @@ export function RemotePrView({
               variant={section === s ? "secondary" : "ghost"}
               size="xs"
               aria-pressed={section === s}
-              onClick={() => setSection(s)}
+              onClick={() => pickSection(s)}
             >
               {SECTION_LABEL[s](pr)}
             </Button>
@@ -3802,7 +5048,7 @@ export function RemotePrView({
         base={pr.baseRefName}
         head={pr.headRefName}
         promotionKind={promotionKind}
-        provider={provider}
+        provider={shown}
         forkBlocked={!!pr.crossRepository}
         hasResolveWorktree={resolveWorktree !== null}
         busy={resolveMergePending || abortResolvePending || detailsPlaceholder}
@@ -3894,7 +5140,10 @@ export function RemotePrView({
             // re-fetching it — PR diffs are among the slowest loads in the app.
             loadDiff: () =>
               queryClient
-                .ensureQueryData(prDiffOptions(repoPath, shownNumber, lens))
+                .ensureQueryData(
+                  prDiffOptions(repoPath, shownNumber, lens, prDiffTarget(pr)),
+                )
+                .then(prDiffText)
                 .then((text) => {
                   // The Files tab's own binary verdict, read from this diff.
                   const bins = binaryRowPaths(pr.files, splitUnifiedDiff(text));
@@ -3912,25 +5161,32 @@ export function RemotePrView({
           }}
           posting={commentPending}
           // The context above is seeded from the rendered PR, so through a switch
+          // (the selection hold included, which still paints the PR it left)
           // `stale` holds both the run and the post — without the spinner that
           // `posting` shows for a real one.
-          stale={detailsPlaceholder}
+          stale={detailsStale}
+          conversationHoldReason={conversationHold.composer}
           // The panel posts its AI review as a comment and passes `asBot: true`,
           // forwarded to the mutation so GitLab attributes it to the review-bot
           // identity (other providers ignore the flag).
-          onPost={(body, opts) =>
-            comment
+          onPost={(body, opts) => {
+            const postedFor = entityKey;
+            return comment
               .mutateAsync({
                 number,
                 body,
                 author: forge.data?.login ?? "You",
                 asBot: opts?.asBot,
               })
-              .catch((e) => {
-                onError(e);
-                throw e; // let the panel skip its success toast / text clear
-              })
-          }
+              .then(
+                () => undefined,
+                (e) => {
+                  latchIfArchived(postedFor, e);
+                  onError(e);
+                  throw e; // let the panel skip its success toast / text clear
+                },
+              );
+          }}
         />
       )}
 
@@ -3948,7 +5204,15 @@ export function RemotePrView({
                 <div className="flex items-start justify-between gap-2">
                   <div className="min-w-0 flex-1">
                     {pr.body.trim() ? (
-                      <Markdown refs={mentions.refs}>{pr.body}</Markdown>
+                      <Markdown
+                        refs={mentions.refs}
+                        hostedImages={hostedImagesFor(
+                          mentions.refs?.repoPath,
+                          mentions.ghHost,
+                        )}
+                      >
+                        {pr.body}
+                      </Markdown>
                     ) : (
                       <p className="text-xs text-muted-foreground">
                         No description provided.
@@ -3975,9 +5239,10 @@ export function RemotePrView({
                         Copy link
                       </DropdownMenuItem>
                       {/* Absent, not disabled, while the description belongs to
-                          the previous PR — the same shape the thread menus take
-                          when their `onQuote` is withheld. */}
-                      {!detailsPlaceholder && (
+                          the previous PR or the composer is read-only — the
+                          same shape the thread menus take when their `onQuote`
+                          is withheld. */}
+                      {!quoteHeld && (
                         <DropdownMenuItem onClick={() => quoteReply(pr.body)}>
                           Quote reply
                         </DropdownMenuItem>
@@ -4003,8 +5268,10 @@ export function RemotePrView({
                   // bar carries the wait itself (a disabled button swallows `title`).
                   <ReactionBar
                     reactions={reactions.data?.body ?? []}
-                    disabled={detailsPlaceholder}
-                    reason={staleReason}
+                    disabled={
+                      detailsPlaceholder || conversationHold.reactions !== null
+                    }
+                    reason={conversationHold.reactions ?? staleReason}
                     held={reactionPickerHeld}
                     onToggle={(content, active) =>
                       toggleReaction(pr.id, content, active)
@@ -4039,7 +5306,7 @@ export function RemotePrView({
                 className="px-0 pb-0"
               />
               {feedReady ? (
-                <>
+                <ThreadReplyHoldContext value={conversationHold.composer}>
                   <PrActivityFeed
                     pr={pr}
                     timeline={timeline}
@@ -4058,12 +5325,12 @@ export function RemotePrView({
                     setRevealThreadId={setRevealThreadId}
                     revealReviewId={revealReviewId}
                     onReviewRevealed={() => setRevealReviewId(null)}
-                    setSection={setSection}
+                    setSection={pickSection}
                     // Drill into the commit via the Commits-tab machinery
                     // (selectedCommitOid → PrCommitDetail).
                     onSelectCommit={(oid) => {
                       setSelectedCommitOid(oid);
-                      setSection("commits");
+                      pickSection("commits");
                     }}
                     canWrite={canWrite}
                     canThreadReply={canThreadReply}
@@ -4071,7 +5338,7 @@ export function RemotePrView({
                     canEditOwnThreadComments={canEditOwnThreadComments}
                     canEditOwnComments={canEditOwnComments}
                     canReact={canReact}
-                    onQuote={detailsPlaceholder ? undefined : quoteReply}
+                    onQuote={quoteHeld ? undefined : quoteReply}
                     onThreadReply={(threadId, body) =>
                       threadReply.mutateAsync({ number, lens, threadId, body })
                     }
@@ -4100,11 +5367,22 @@ export function RemotePrView({
                       detailsPlaceholder ? undefined : askDeleteComment
                     }
                     editHeld={detailsPlaceholder}
+                    // Edits hold only on a proven archive: whether a lock refuses edits to
+                    // the viewer's own comments is unverified.
+                    editHeldReason={
+                      archived ? PR_ARCHIVED_READONLY_MESSAGE : null
+                    }
                     onHideComment={hideComment}
                     onUnhideComment={unhideComment}
                     onToggleReaction={toggleReaction}
-                    reactionsHeld={detailsPlaceholder}
-                    reactionsReason={staleReason ?? null}
+                    // The permission reason ranks above the stale one, as it
+                    // does for the menus above.
+                    reactionsHeld={
+                      detailsPlaceholder || conversationHold.reactions !== null
+                    }
+                    reactionsReason={
+                      conversationHold.reactions ?? staleReason ?? null
+                    }
                     reactionPickerHeld={reactionPickerHeld}
                   />
                   {/* Residual review threads — those NOT shown inline under a review
@@ -4129,7 +5407,7 @@ export function RemotePrView({
                     isPaused={reviewThreads.isPaused}
                     isFetching={reviewThreads.isFetching}
                     onRetry={() => void reviewThreads.refetch()}
-                    onQuote={detailsPlaceholder ? undefined : quoteReply}
+                    onQuote={quoteHeld ? undefined : quoteReply}
                     onReply={
                       canThreadReply
                         ? (threadId, body) =>
@@ -4164,6 +5442,11 @@ export function RemotePrView({
                         : undefined
                     }
                     editHeld={detailsPlaceholder}
+                    // Edits hold only on a proven archive: whether a lock refuses edits to
+                    // the viewer's own comments is unverified.
+                    editHeldReason={
+                      archived ? PR_ARCHIVED_READONLY_MESSAGE : null
+                    }
                     provider={providerKey}
                     apply={suggestionApply}
                     fileDiffLookup={fileDiffLookup}
@@ -4189,7 +5472,7 @@ export function RemotePrView({
                         No activity yet.
                       </p>
                     )}
-                </>
+                </ThreadReplyHoldContext>
               ) : (
                 <ListRowSkeletons
                   rows={3}
@@ -4211,7 +5494,15 @@ export function RemotePrView({
               value={compose.value}
               onChange={compose.set}
               onSubmit={submitComment}
-              onClear={() => compose.set("")}
+              onClear={() => {
+                compose.set("");
+                endDraftAttachments(attachments.draftKey);
+              }}
+              attachments={attachments}
+              hostedImages={hostedImagesFor(
+                mentions.refs?.repoPath,
+                mentions.ghHost,
+              )}
               submitLabel="Comment"
               ariaLabel="Leave a comment"
               placeholder="Leave a comment…"
@@ -4221,6 +5512,8 @@ export function RemotePrView({
               // including the switch, where the comment would post against the
               // previously rendered PR.
               reason={composerReason}
+              readOnlyReason={conversationHold.composer}
+              holdKey={entityKey}
               actions={
                 <>
                   {/* The Review control opens the batch submit dialog for every
@@ -4256,7 +5549,10 @@ export function RemotePrView({
                         // Every term of `disabled` gets words this way, `busy`'s via
                         // `composerReason`, so the hold is never mute.
                         disabled={
-                          busy || approvals.isPending || approvals.isError
+                          busy ||
+                          approvals.isPending ||
+                          approvals.isError ||
+                          approveHeadHold !== null
                         }
                         reason={(() => {
                           switch (true) {
@@ -4268,6 +5564,8 @@ export function RemotePrView({
                               );
                             case approvals.isPending:
                               return "Checking approval state…";
+                            case approveHeadHold !== null:
+                              return approveHeadHold;
                             default:
                               return undefined;
                           }
@@ -4322,7 +5620,16 @@ export function RemotePrView({
                       // rather than lost. Every term of `disabled` gets words this
                       // way, `busy`'s via `composerReason`.
                       disabled={
-                        busy || approvals.isPending || approvals.isError
+                        busy ||
+                        approvals.isPending ||
+                        approvals.isError ||
+                        requestHeldForImages(
+                          approval?.viewerRequestedChanges ?? false,
+                        ) ||
+                        requestHeldForAttaching(
+                          approval?.viewerRequestedChanges ?? false,
+                        ) ||
+                        requestChangesHeadHold !== null
                       }
                       reason={(() => {
                         switch (true) {
@@ -4332,6 +5639,16 @@ export function RemotePrView({
                             return composerReason ?? BUSY_HOLD_FALLBACK_REASON;
                           case approvals.isPending:
                             return "Checking review state…";
+                          case requestHeldForImages(
+                            approval?.viewerRequestedChanges ?? false,
+                          ):
+                            return REQUEST_CHANGES_IMAGES_REASON;
+                          case requestHeldForAttaching(
+                            approval?.viewerRequestedChanges ?? false,
+                          ):
+                            return ATTACHING_REASON;
+                          case requestChangesHeadHold !== null:
+                            return requestChangesHeadHold;
                           default:
                             return undefined;
                         }
@@ -4343,15 +5660,20 @@ export function RemotePrView({
                           : (approval?.viewerRequestedChanges ?? false)
                       }
                       onClick={requestChanges}
-                      title={
-                        approval?.viewerRequestedChanges
-                          ? canUnrequestChanges
-                            ? "Revoke your change request"
-                            : "You've requested changes — approve, or remove yourself as a reviewer on GitLab, to clear"
-                          : compose.value.trim()
-                            ? "Request changes, posting your draft as a comment"
-                            : `Request changes on this ${prNoun} (adds you as a reviewer)`
-                      }
+                      title={(() => {
+                        switch (true) {
+                          case approval?.viewerRequestedChanges === true &&
+                            canUnrequestChanges:
+                            return "Revoke your change request";
+                          case approval?.viewerRequestedChanges === true:
+                            return "You've requested changes — approve, or remove yourself as a reviewer on GitLab, to clear";
+                          case compose.value.trim() !== "" &&
+                            conversationHold.composer === null:
+                            return "Request changes, posting your draft as a comment";
+                          default:
+                            return `Request changes on this ${prNoun} (adds you as a reviewer)`;
+                        }
+                      })()}
                       className={cn(
                         approval?.viewerRequestedChanges &&
                           "border-warning/40 text-warning",
@@ -4423,7 +5745,11 @@ export function RemotePrView({
         })()}
 
       {section === "files" && (
-        <div className="flex min-h-0 flex-1 flex-col">
+        <div
+          ref={diffRetry.hostRef}
+          tabIndex={-1}
+          className="flex min-h-0 flex-1 flex-col"
+        >
           {/* Pending-review status bar — hidden until a draft exists. */}
           <PendingReviewBar
             repoPath={repoPath}
@@ -4451,58 +5777,108 @@ export function RemotePrView({
                 : "shrink-0 border-b px-4 py-1.5"
             }
           />
+          {diffFailedUnshown && (
+            <div className="shrink-0 pb-6">
+              <PrDiffFailedNotice
+                onRetry={() => void prDiff.refetch()}
+                retryRef={diffRetry.retryRef}
+              />
+            </div>
+          )}
           {!filesMissing && (
-            <PrFilesPane
-              files={pr.files}
-              binaryPaths={binaryPaths}
-              effectivePath={effectivePath}
-              onSelectPath={setSelectedPath}
-              fileDiff={fileDiff}
-              isPending={prDiff.isPending}
-              isError={prDiff.isError}
-              isPaused={prDiff.isPaused}
-              isFetching={prDiff.isFetching}
-              onRetry={() => void prDiff.refetch()}
-              dataIsPlaceholder={prDiff.isPlaceholderData}
-              // The same threads + handlers/gates the Conversation block uses — one
-              // filtered list off the top-level read, not a second fetch, so an
-              // unsubmitted GitHub review's drafts stay out of BOTH tabs rather than
-              // anchoring here as ordinary Reply/Resolve threads. The app's own drafts
-              // arrive separately below, badged. Quoting from a diff card feeds the
-              // view-level composer (persists to Conversation).
-              threads={threadClaims.visibleThreads}
-              drafts={drafts.data}
-              repoPath={repoPath}
-              lens={lens}
-              number={shownNumber}
-              lineWidget={reviewLineWidget}
-              onQuote={detailsPlaceholder ? undefined : quoteReply}
-              onReply={
-                canThreadReply
-                  ? (threadId, body) =>
-                      threadReply.mutateAsync({ number, lens, threadId, body })
-                  : undefined
-              }
-              onResolve={
-                canThreadResolve
-                  ? (threadId, resolved) =>
-                      threadResolve.mutateAsync({
-                        number,
-                        lens,
-                        threadId,
-                        resolved,
-                      })
-                  : undefined
-              }
-              pendingWrites={pendingThreadWrites}
-              provider={providerKey}
-              apply={suggestionApply}
-              fileDiffLookup={fileDiffLookup}
-              mentions={mentions}
-              // Pin the file-row Blame at the forge-reported tip: GitHub's capped
-              // commits list can end short of it.
-              blameRev={prHeadSha(pr)}
-            />
+            <ThreadReplyHoldContext value={conversationHold.composer}>
+              <PrFilesPane
+                filter={fileFilter}
+                binaryPaths={binaryPaths}
+                onSelectPath={pickPath}
+                fileDiff={fileDiff}
+                isPending={prDiff.isPending}
+                isError={prDiff.isError}
+                isPaused={prDiff.isPaused}
+                isFetching={prDiff.isFetching}
+                onRetry={() => void prDiff.refetch()}
+                failed={diffFailedNoSlot}
+                failedRetryRef={diffRetry.retryRef}
+                dataIsPlaceholder={prDiff.isPlaceholderData}
+                // Revs with no answer, or a diff that is not this head's own
+                // (another record's, or an older head's: the revs name the new
+                // head), read no files; a failed refetch keeps the answer it had.
+                contentRevs={!diffNotOwn ? contentRevs.data : undefined}
+                // Settled with no answer (a refused read is never retried), or
+                // a target naming no head (the revs read never starts): the
+                // pane drops any image pair it kept, never under an older
+                // head's text, whose pair it is.
+                revsUnavailable={
+                  !diffNotOwn &&
+                  (!diffTarget?.head ||
+                    (contentRevs.isError &&
+                      !contentRevs.isFetching &&
+                      contentRevs.data === undefined))
+                }
+                // A first revs read parked offline: the whitespace view falls
+                // back to its offline note instead of waiting on it.
+                revsPaused={
+                  !diffNotOwn &&
+                  contentRevs.isPaused &&
+                  contentRevs.data === undefined
+                }
+                // The same threads + handlers/gates the Conversation block uses — one
+                // filtered list off the top-level read, not a second fetch, so an
+                // unsubmitted GitHub review's drafts stay out of BOTH tabs rather than
+                // anchoring here as ordinary Reply/Resolve threads. The app's own drafts
+                // arrive separately below, badged. Quoting from a diff card feeds the
+                // view-level composer (persists to Conversation).
+                threads={threadClaims.visibleThreads}
+                drafts={drafts.data}
+                repoPath={repoPath}
+                lens={lens}
+                number={shownNumber}
+                lineWidget={reviewLineWidget}
+                onQuote={quoteHeld ? undefined : quoteReply}
+                onReply={
+                  canThreadReply
+                    ? (threadId, body) =>
+                        threadReply.mutateAsync({
+                          number,
+                          lens,
+                          threadId,
+                          body,
+                        })
+                    : undefined
+                }
+                onResolve={
+                  canThreadResolve
+                    ? (threadId, resolved) =>
+                        threadResolve.mutateAsync({
+                          number,
+                          lens,
+                          threadId,
+                          resolved,
+                        })
+                    : undefined
+                }
+                pendingWrites={pendingThreadWrites}
+                onEditComment={
+                  canEditOwnThreadComments && !detailsPlaceholder
+                    ? saveThreadCommentEdit
+                    : undefined
+                }
+                onDeleteComment={
+                  canEditOwnThreadComments && !detailsPlaceholder
+                    ? askDeleteThreadComment
+                    : undefined
+                }
+                editHeld={detailsPlaceholder}
+                editHeldReason={archived ? PR_ARCHIVED_READONLY_MESSAGE : null}
+                provider={providerKey}
+                apply={suggestionApply}
+                fileDiffLookup={fileDiffLookup}
+                mentions={mentions}
+                // Pin the file-row Blame at the forge-reported tip: GitHub's capped
+                // commits list can end short of it.
+                blameRev={prHeadSha(pr)}
+              />
+            </ThreadReplyHoldContext>
           )}
         </div>
       )}
@@ -4537,7 +5913,7 @@ export function RemotePrView({
               size="sm"
               disabled={busy || writeBlocked}
               reason={writeReason ?? composerReason}
-              title="Turn this pull request back into a draft"
+              title={`Turn this ${prNoun} back into a draft`}
               onClick={() => void convertToDraft()}
             >
               Convert to draft
@@ -4554,7 +5930,7 @@ export function RemotePrView({
               title={
                 queuedWarning?.key === queuedKey
                   ? queuedWarning.text
-                  : "Merges when the queue reaches it"
+                  : "GitHub accepted the merge but hasn't reported it merged yet"
               }
             >
               <ClockCountdownIcon className="size-3.5 shrink-0" />
@@ -4594,8 +5970,11 @@ export function RemotePrView({
             <DisabledReasonButton
               variant="outline"
               size="sm"
-              disabled={busy || triageBlocked || !!offlineHold}
-              reason={triageReason ?? composerReason ?? offlineHold}
+              ref={closeButtonRef}
+              disabled={
+                busy || triageBlocked || !!offlineHold || rideHold !== null
+              }
+              reason={triageReason ?? composerReason ?? offlineHold ?? rideHold}
               onClick={doClose}
               title={
                 draftRidesStateChange
@@ -4687,8 +6066,9 @@ export function RemotePrView({
           <DisabledReasonButton
             variant="outline"
             size="sm"
-            disabled={busy || triageBlocked}
-            reason={triageReason ?? composerReason}
+            ref={reopenButtonRef}
+            disabled={busy || triageBlocked || rideHold !== null}
+            reason={triageReason ?? composerReason ?? rideHold}
             onClick={doReopen}
             title={
               draftRidesStateChange
@@ -4705,22 +6085,33 @@ export function RemotePrView({
       <MergePrDialog
         open={mergeOpen && hold.interactive}
         onClose={() => setMergeOpen(false)}
-        number={number}
-        host={remoteLabel}
-        prNoun={prNoun}
+        target={{ kind: "remote", number, host: remoteLabel, prNoun }}
         headRefName={pr.headRefName}
         baseRefName={pr.baseRefName}
         strategyLabel={MERGE_LABEL[mergeStrategy]}
-        deleteBranch={deleteBranch}
-        onDeleteBranchChange={setDeleteBranch}
-        headIsDefault={headIsDefault}
-        deletionBlocked={headDeletionBlocked}
+        deleteBranch={{
+          checked: deleteBranch,
+          onChange: setDeleteBranch,
+          headIsDefault,
+          blocked: headDeletionBlock,
+        }}
         pending={mergeAuto ? armAutoMergePending : mergePending}
-        heldReason={offlineHold}
+        heldReason={mergeDialogHold}
         onConfirm={confirmMerge}
+        // A landed merge unmounts the footer holding the Merge trigger, so the
+        // close lands on the framed view itself instead of <body>.
+        finalFocus={(popup) =>
+          mergeDialogFinalFocus(openFooterRef.current, viewRef.current, popup)
+        }
         auto={mergeAuto}
         stackNotice={stackMerge?.notice}
         confirmLabel={stackMerge?.confirmLabel}
+        draft={mergeDraft}
+        failure={
+          mergeFailure !== null && mergeFailure.session === mergeSession
+            ? mergeFailure.text
+            : undefined
+        }
       />
 
       <EditTitleBodyDialog
@@ -4736,8 +6127,11 @@ export function RemotePrView({
         contentClassName="sm:max-w-lg"
         bodyTextareaClassName="max-h-72 min-h-24 resize-y font-mono"
         mentions={mentions}
+        hostedImages={hostedImagesFor(mentions.refs?.repoPath, mentions.ghHost)}
         onGenerate={aiEnabled ? runGenerate : undefined}
         generating={prGen.generating}
+        generateDisabled={editSavingImages}
+        attachments={editAttachments}
         belowBody={
           <>
             <BaseBranchField
@@ -4752,10 +6146,20 @@ export function RemotePrView({
                 repoPath={repoPath}
                 lens={lens}
                 chips={linkedIssues}
-                onToggleKeyword={toggleIssueKeyword}
-                onRemove={removeIssue}
-                onPick={pickIssue}
+                onToggleKeyword={(n) => {
+                  markEditChipsTouched();
+                  toggleIssueKeyword(n);
+                }}
+                onRemove={(n) => {
+                  markEditChipsTouched();
+                  removeIssue(n);
+                }}
+                onPick={(n) => {
+                  markEditChipsTouched();
+                  pickIssue(n);
+                }}
                 disabled={prGen.generating}
+                appliedOn="save"
               />
             ) : canJiraMention ? (
               <LinkedIssuesField
@@ -4763,9 +6167,16 @@ export function RemotePrView({
                 repoPath={repoPath}
                 link={jiraLink.data ?? null}
                 jiraChips={jiraChips}
-                onRemove={removeJiraChip}
-                onPick={pickJiraChip}
+                onRemove={(key) => {
+                  markEditChipsTouched();
+                  removeJiraChip(key);
+                }}
+                onPick={(key) => {
+                  markEditChipsTouched();
+                  pickJiraChip(key);
+                }}
                 disabled={prGen.generating}
+                appliedOn="save"
               />
             ) : null}
           </>
@@ -4782,16 +6193,18 @@ export function RemotePrView({
               Cancel
             </Button>
           ) : (
-            <Button
+            <DisabledReasonButton
               type="button"
               variant="outline"
               size="xs"
               onClick={runGenerate}
+              disabled={editSavingImages}
+              reason={editSavingImages ? ACT_PENDING_REASON : null}
               title={`Generate the title and description with AI${generateHint}`}
             >
               <SparkleIcon data-icon="inline-start" />
               Generate
-            </Button>
+            </DisabledReasonButton>
           )
         }
       />
@@ -4836,7 +6249,14 @@ export function RemotePrView({
           canRequestChanges: canWrite || canRequestChanges,
         }}
         remoteLabel={remoteLabel}
+        prNoun={prNoun}
         lens={lens}
+        headHeldReason={submitReviewHeadHold(
+          headPending,
+          headCold,
+          headUnproven,
+          prNoun,
+        )}
       />
 
       {/* Palette-triggered "Discard pending review" confirmation (the bar has its

@@ -3,6 +3,7 @@ import type {
   BlameLine,
   CommitAuthor,
   CommitDetails,
+  CommitPrefixMatch,
   CommitSummary,
   DiffStatEntry,
   FileDiff,
@@ -42,6 +43,14 @@ export const gitLog = (
     search: search ?? null,
   });
 
+/** Every commit whose id starts with a 4..=64-hex prefix: on-branch first, then
+ *  newest, at most 20 (the newest, kept before the on-branch ordering). */
+export const gitFindCommitsByPrefix = (repoPath: string, prefix: string) =>
+  invoke<CommitPrefixMatch[]>("git_find_commits_by_prefix", {
+    repoPath,
+    prefix,
+  });
+
 export const gitCommitDetails = (repoPath: string, hash: string) =>
   invoke<CommitDetails>("git_commit_details", { repoPath, hash });
 
@@ -62,7 +71,14 @@ export const gitCommitFileDiff = (
   repoPath: string,
   hash: string,
   filePath: string,
-) => invoke<FileDiff>("git_commit_file_diff", { repoPath, hash, filePath });
+  ignoreWhitespace = false,
+) =>
+  invoke<FileDiff>("git_commit_file_diff", {
+    repoPath,
+    hash,
+    filePath,
+    ignoreWhitespace,
+  });
 
 /** Scans the working tree for TODO/FIXME/HACK/… code comments (case-sensitive
  *  fixed-string `git grep`), grouped by path in output order. `maxHits` caps the

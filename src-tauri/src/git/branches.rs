@@ -5,11 +5,11 @@ use tauri::State;
 use crate::error::{AppError, AppResult};
 use crate::git::ignored_guard::{self, ignored_files_in_the_way, name_paths};
 use crate::git::runner::{
-    acquire_repo_lock, acquire_repo_lock_unbounded, is_config_lock_contention, run_git,
-    run_git_config_write, run_git_config_write_held, run_git_mutating,
-    run_git_mutating_config_write, run_git_raw, run_git_worktree_admin, try_acquire_repo_lock,
-    ConfigWriteHeld, GitOutput, DEFAULT_TIMEOUT, LOCK_WAIT_TIMEOUT, NETWORK_LOCK_WAIT_TIMEOUT,
-    NETWORK_TIMEOUT, WORKTREE_OP_TIMEOUT,
+    acquire_repo_lock, acquire_repo_lock_unbounded, config_lock_busy, holder_label,
+    is_config_lock_contention, run_git, run_git_config_write, run_git_config_write_held,
+    run_git_raw, run_git_raw_index_retry, run_git_worktree_admin, subcommand_of,
+    try_acquire_repo_lock, with_config_write_lock, ConfigWriteHeld, GitOutput, DEFAULT_TIMEOUT,
+    LOCK_WAIT_TIMEOUT, NETWORK_LOCK_WAIT_TIMEOUT, NETWORK_TIMEOUT, WORKTREE_OP_TIMEOUT,
 };
 use crate::git::types::{Branch, BranchDivergence, RemoteBranch};
 use crate::state::AppState;
@@ -167,6 +167,10 @@ pub(crate) fn unborn_head_error() -> AppError {
 /// `heads/<name>` (or the full ref, when that is ambiguous too) and every row action
 /// would target the wrong name. `%(upstream:short)` stays short on purpose — the UI
 /// hands it back as a rev, which its disambiguated form resolves correctly.
+///
+/// The same spawn lists every remote's `HEAD` (`**`, since `*` stops at the `/` of a
+/// slash-named remote) so `upstream_is_remote_default` compares two full refs, exact
+/// under a remapped fetch refspec. A dangling remote HEAD prints no row: false.
 #[tauri::command]
 pub async fn git_branches(repo_path: String) -> AppResult<Vec<Branch>> {
     let out = run_git(
@@ -174,17 +178,45 @@ pub async fn git_branches(repo_path: String) -> AppResult<Vec<Branch>> {
         &[
             "for-each-ref",
             "refs/heads",
-            "--format=%(refname)%00%(upstream:short)%00%(HEAD)%00%(committerdate:iso8601-strict)%00%(upstream:track)%00%(upstream:remotename)%00%(upstream:remoteref)",
+            "refs/remotes/**/HEAD",
+            "--format=%(refname)%00%(upstream:short)%00%(HEAD)%00%(committerdate:iso8601-strict)%00%(upstream:track)%00%(upstream:remotename)%00%(upstream:remoteref)%00%(upstream)%00%(symref)",
         ],
         DEFAULT_TIMEOUT,
     )
     .await?;
     let text = out.stdout_lossy();
-    let archived = read_archived_set(&repo_path).await?;
+    let flags = read_branch_flags(&repo_path).await?;
+    let remote_heads: std::collections::HashMap<&str, &str> = text
+        .lines()
+        .filter_map(|line| {
+            let fields: Vec<&str> = line.split('\0').collect();
+            let refname = fields.first()?;
+            let symref = fields.get(8).filter(|s| !s.is_empty())?;
+            (refname.starts_with("refs/remotes/") && refname.ends_with("/HEAD"))
+                .then_some((*refname, *symref))
+        })
+        .collect();
+    // Read once per listing; a failed read leaves every row's push destination unknown.
+    #[cfg(test)]
+    run_test_hook(&LISTING_ROUTING_HOOK).await;
+    let routing = crate::git::remote::named_push_routing(&repo_path)
+        .await
+        .ok();
+    // Rows whose live upstream has another name: (row index, upstream name, full ref).
+    let mut candidates: Vec<(usize, String, String)> = Vec::new();
     let mut branches = Vec::new();
     for line in text.lines() {
         let mut parts = line.split('\0');
-        let (Some(refname), upstream, head, date, track, upstream_remote, upstream_remote_ref) = (
+        let (
+            Some(refname),
+            upstream,
+            head,
+            date,
+            track,
+            upstream_remote,
+            upstream_remote_ref,
+            upstream_full,
+        ) = (
             parts.next(),
             parts.next(),
             parts.next(),
@@ -192,7 +224,9 @@ pub async fn git_branches(repo_path: String) -> AppResult<Vec<Branch>> {
             parts.next(),
             parts.next(),
             parts.next(),
-        ) else {
+            parts.next(),
+        )
+        else {
             continue;
         };
         let Some(name) = refname
@@ -203,12 +237,45 @@ pub async fn git_branches(repo_path: String) -> AppResult<Vec<Branch>> {
         };
         let (upstream_ahead, upstream_behind, upstream_gone) =
             parse_upstream_track(track.unwrap_or(""));
+        let remote = upstream_remote.unwrap_or("");
+        let upstream_full = upstream_full.unwrap_or("");
+        let upstream_is_remote_default = !upstream_gone
+            && crate::git::remote::is_named_remote(remote)
+            && upstream_remote_ref.is_some_and(|r| r.starts_with("refs/heads/"))
+            && !upstream_full.is_empty()
+            && crate::git::remote::upstream_is_remote_default(
+                remote_heads
+                    .get(format!("refs/remotes/{remote}/HEAD").as_str())
+                    .copied(),
+                upstream_full,
+            ) == Some(true);
+        let upstream_kind =
+            crate::git::remote::upstream_from_remoteref(upstream_remote_ref.unwrap_or(""));
+        let candidate_up = match &upstream_kind {
+            crate::git::remote::Upstream::Branch(up)
+                if !upstream_gone
+                    && crate::git::remote::is_named_remote(remote)
+                    && !upstream_is_remote_default
+                    && up != name =>
+            {
+                Some(up.clone())
+            }
+            _ => None,
+        };
+        if let (Some(up), Ok(full_ref)) = (candidate_up, branch_full_ref(name)) {
+            candidates.push((branches.len(), up, full_ref));
+        }
+        let (named_push_remote, named_push_branch, named_push_refused) = named_push_fields(
+            routing
+                .as_ref()
+                .map(|r| r.destination(name, &upstream_kind, remote, upstream_gone)),
+        );
         branches.push(Branch {
             name: name.to_string(),
             is_current: head == Some("*"),
             upstream: upstream.filter(|u| !u.is_empty()).map(str::to_string),
             last_commit_date: date.unwrap_or("").to_string(),
-            archived: archived.contains(name),
+            archived: flags.archived.contains(name),
             upstream_ahead,
             upstream_behind,
             upstream_gone,
@@ -216,9 +283,49 @@ pub async fn git_branches(repo_path: String) -> AppResult<Vec<Branch>> {
             upstream_remote_ref: upstream_remote_ref
                 .filter(|r| !r.is_empty())
                 .map(str::to_string),
+            keep_local: flags.keep_local.contains(name),
+            upstream_is_remote_default,
+            renamed_from_upstream: false,
+            named_push_remote,
+            named_push_branch,
+            named_push_refused,
         });
     }
+    // One reflog spawn per chunk of candidates; a failed spawn (one ref deleted since the
+    // listing fails the whole call) leaves that chunk's rows false and the listing whole.
+    #[cfg(test)]
+    run_test_hook(&LISTING_REFLOG_HOOK).await;
+    for chunk in candidates.chunks(REFLOG_BATCH) {
+        let refs: Vec<String> = chunk
+            .iter()
+            .map(|(_, _, full_ref)| full_ref.clone())
+            .collect();
+        match read_reflog_subjects(&repo_path, &refs).await {
+            Ok(subjects) => {
+                for (row, up, full_ref) in chunk {
+                    let subjects = subjects.get(full_ref).map_or(&[][..], Vec::as_slice);
+                    let previous = previous_branch_names(subjects, &branches[*row].name);
+                    branches[*row].renamed_from_upstream = previous.contains(up);
+                }
+            }
+            Err(e) => {
+                eprintln!("gitdesktop: branch-list reflog read failed (rows read false): {e}")
+            }
+        }
+    }
     Ok(branches)
+}
+
+/// A row's three push-destination fields; an unread routing (None) is `None`/`None`/false.
+fn named_push_fields(
+    destination: Option<crate::git::remote::NamedPushDestination>,
+) -> (Option<String>, Option<String>, bool) {
+    use crate::git::remote::NamedPushDestination;
+    match destination {
+        Some(NamedPushDestination::To { remote, branch }) => (Some(remote), Some(branch), false),
+        Some(NamedPushDestination::Refused) => (None, None, true),
+        None => (None, None, false),
+    }
 }
 
 /// The for-each-ref atoms [`push_destination_fields`] reads, appended NUL-separated
@@ -227,6 +334,10 @@ pub async fn git_branches(repo_path: String) -> AppResult<Vec<Branch>> {
 /// upstream's tracking ref it is compared with.
 const PUSH_DESTINATION_ATOMS: &str =
     "%(push:remotename)%00%(push:remoteref)%00%(push)%00%(upstream)";
+
+/// The position of `%(upstream)` among [`PUSH_DESTINATION_ATOMS`], for readers that
+/// take that one atom off a line.
+pub(crate) const UPSTREAM_ATOM_INDEX: usize = 3;
 
 /// Runs `for-each-ref <pattern>` with `base_format` extended by
 /// [`PUSH_DESTINATION_ATOMS`]. A git that rejects one of them fails the whole command,
@@ -311,7 +422,8 @@ pub(crate) fn push_destination_fields(
 /// remapped fetch refspec, `team/…`) is unresolved: a wrong branch name is never an
 /// answer. A mirror push remote (`remote.<r>.mirror`) resolves here like any other; the
 /// atoms can't tell it apart, so the status read clears it from the push config, except
-/// for the branch's own same-named live upstream, where it reads no config.
+/// for the branch's own same-named live upstream, where it reads no config. Every app
+/// push to a mirror is refused before git runs (`refuse_mirror_push`).
 fn push_destination(
     local: &str,
     push_remote: &str,
@@ -367,82 +479,193 @@ fn parse_upstream_track(track: &str) -> (u32, u32, bool) {
     (ahead, behind, gone)
 }
 
-/// Branches that exist on a remote, for the switcher's "Remote" group. Returns
-/// every `refs/remotes/<remote>/<branch>` (skipping each remote's symbolic
-/// `HEAD`); the frontend drops the ones already checked out locally and the
-/// internal `gd/session/*` branches. The list reflects the last fetch.
+/// Splits a remote-tracking ref past `refs/remotes/` at the longest configured
+/// remote followed by `/` (a remote name may itself hold `/`), else at the first
+/// `/`; `None` when either side would be empty. The same rule as Compare's
+/// `splitRemoteDisplay`, so against the same remote list the two agree on every row.
+fn split_remote_tracking<'a>(rest: &'a str, remotes: &[String]) -> Option<(&'a str, &'a str)> {
+    let mut slash = rest.find('/')?;
+    for remote in remotes {
+        if remote.len() > slash
+            && rest
+                .strip_prefix(remote.as_str())
+                .is_some_and(|tail| tail.starts_with('/'))
+        {
+            slash = remote.len();
+        }
+    }
+    let (remote, name) = (&rest[..slash], &rest[slash + 1..]);
+    (!remote.is_empty() && !name.is_empty()).then_some((remote, name))
+}
+
+/// Branches that exist on a remote, feeding every remote-branch list. Returns
+/// every `refs/remotes/<remote>/<branch>`, skipping each configured remote's
+/// symbolic `HEAD`; consumers drop what they don't offer (such as
+/// `gd/session/*`). The list reflects the last fetch. A failed
+/// remotes read fails the list: a guessed split would leak session branches.
 #[tauri::command]
 pub async fn git_remote_branches(repo_path: String) -> AppResult<Vec<RemoteBranch>> {
-    let out = run_git(
-        Some(&repo_path),
-        &[
-            "for-each-ref",
-            "refs/remotes",
-            "--format=%(refname)%00%(committerdate:iso8601-strict)",
-        ],
-        DEFAULT_TIMEOUT,
-    )
-    .await?;
+    let (out, remotes) = tokio::try_join!(
+        run_git(
+            Some(&repo_path),
+            &[
+                "for-each-ref",
+                "refs/remotes",
+                "--format=%(refname)%00%(committerdate:iso8601-strict)%00%(objectname)",
+            ],
+            DEFAULT_TIMEOUT,
+        ),
+        crate::git::remote::git_remotes(repo_path.clone()),
+    )?;
     let mut branches = Vec::new();
     for line in out.stdout_lossy().lines() {
         let mut parts = line.split('\0');
-        let (Some(refname), date) = (parts.next(), parts.next()) else {
+        let (Some(refname), date, tip) = (parts.next(), parts.next(), parts.next()) else {
             continue;
         };
         // Full ref, stripped of exactly `refs/remotes/`: the short form turns into
         // `remotes/<remote>/<branch>` when a local ref is named `<remote>/<branch>`.
-        // Split once so a branch name containing `/` stays intact (a remote name
-        // containing `/` still mis-splits).
+        // A `/` inside a branch name or a configured remote's name stays whole; a ref
+        // under no configured remote splits at its first `/`.
         let Some((remote, name)) = refname
             .strip_prefix("refs/remotes/")
-            .and_then(|r| r.split_once('/'))
+            .and_then(|r| split_remote_tracking(r, &remotes))
         else {
             continue;
         };
         // Skip the remote's symbolic HEAD (`origin/HEAD` → points at the default).
-        if name == "HEAD" || name.is_empty() {
+        if name == "HEAD" {
             continue;
         }
         branches.push(RemoteBranch {
             name: name.to_string(),
             remote: remote.to_string(),
             last_commit_date: date.unwrap_or("").to_string(),
+            tip: tip.unwrap_or("").to_string(),
         });
     }
     Ok(branches)
 }
 
-/// The set of branches the user has archived, from local git config
-/// (`branch.<name>.gitdesktopArchived true`). git keeps these in sync across
-/// renames and removes them on delete, so they never go stale.
-async fn read_archived_set(
-    repo_path: &str,
-) -> AppResult<std::collections::HashSet<String>> {
+/// The per-branch flags the branch list reads from git config.
+#[derive(Debug, Default)]
+struct BranchFlags {
+    archived: HashSet<String>,
+    keep_local: HashSet<String>,
+}
+
+/// The branches the user has archived (`branch.<name>.gitdesktopArchived true`) and
+/// marked Keep local ([`keep_local_key`]), in one config read. git keeps both in sync
+/// across renames and removes them on delete, so they never go stale. A failed read
+/// fails the list ([`branch_flags_answer`]): it must not show a marked branch unmarked
+/// while the push guard refuses it.
+async fn read_branch_flags(repo_path: &str) -> AppResult<BranchFlags> {
     let out = run_git_raw(
         Some(repo_path),
-        &["config", "--get-regexp", r"^branch\..*\.gitdesktoparchived$"],
+        &[
+            "config",
+            "--get-regexp",
+            r"^branch\..*\.gitdesktop(archived|localonly)$",
+        ],
         DEFAULT_TIMEOUT,
     )
     .await?;
-    let mut set = std::collections::HashSet::new();
-    if out.code == 0 {
-        for line in out.stdout_lossy().lines() {
-            // "branch.<name>.gitdesktoparchived true"
-            let Some((key, value)) = line.split_once(' ') else {
-                continue;
-            };
-            if value.trim() != "true" {
-                continue;
+    branch_flags_answer(&out)
+}
+
+/// The verdict over one flag read: exit 1 is "no key matched" whatever stderr carries,
+/// since the regex is a constant; any exit other than 0 or 1 is an `Err`.
+fn branch_flags_answer(out: &GitOutput) -> AppResult<BranchFlags> {
+    match out.code {
+        0 => Ok(parse_branch_flags(&out.stdout_lossy())),
+        1 => Ok(BranchFlags::default()),
+        code => Err(AppError::Git {
+            code,
+            stderr: out.full_failure_text(),
+        }),
+    }
+}
+
+/// Parses `--get-regexp` lines: `key value`, `key ` for an empty value, bare `key` for
+/// a valueless one. Archived keeps its literal `true` rule; Keep local is marked unless
+/// git reads the last entry as a definite false, so junk reads marked like the guard.
+fn parse_branch_flags(text: &str) -> BranchFlags {
+    let mut flags = BranchFlags::default();
+    let mut keep_local = std::collections::HashMap::new();
+    for line in text.lines() {
+        let (key, value) = match line.split_once(' ') {
+            Some((key, value)) => (key, Some(value)),
+            None => (line, None),
+        };
+        let Some(rest) = key.strip_prefix("branch.") else {
+            continue;
+        };
+        if let Some(name) = rest.strip_suffix(".gitdesktoparchived") {
+            if value.is_some_and(|v| v.trim() == "true") {
+                flags.archived.insert(name.to_string());
             }
-            if let Some(name) = key
-                .strip_prefix("branch.")
-                .and_then(|k| k.strip_suffix(".gitdesktoparchived"))
-            {
-                set.insert(name.to_string());
-            }
+        } else if let Some(name) = rest.strip_suffix(".gitdesktoplocalonly") {
+            let marked = crate::git::diff::git_config_bool(value) != Some(false);
+            keep_local.insert(name, marked);
         }
     }
-    Ok(set)
+    flags.keep_local = keep_local
+        .into_iter()
+        .filter(|&(_, marked)| marked)
+        .map(|(name, _)| name.to_string())
+        .collect();
+    flags
+}
+
+/// The git config key that marks a branch Keep local. The subsection is the exact
+/// branch name (case-sensitive), so only that spelling is marked.
+pub(crate) fn keep_local_key(name: &str) -> String {
+    format!("branch.{name}.gitdesktopLocalOnly")
+}
+
+/// Whether `name` is marked Keep local: the one Rust read, the same command the
+/// managed pre-push hook runs, across every config scope. Unset or false allows; any
+/// answer git can't give as a bool (junk, an invalid key) is an `Err`, so a guard built
+/// on it fails closed. A non-repository reads unset: nothing can be pushed from one.
+pub(crate) async fn branch_keep_local(repo_path: &str, name: &str) -> AppResult<bool> {
+    branch_keep_local_env(repo_path, name, &[]).await
+}
+
+/// [`branch_keep_local`] with extra spawn environment: the tests' per-spawn seam.
+async fn branch_keep_local_env(
+    repo_path: &str,
+    name: &str,
+    envs: &[(&str, &str)],
+) -> AppResult<bool> {
+    let key = keep_local_key(name);
+    let out = crate::git::runner::run_git_raw_env(
+        Some(repo_path),
+        &["config", "--type=bool", "--get", &key],
+        envs,
+        DEFAULT_TIMEOUT,
+    )
+    .await?;
+    keep_local_answer(&out)
+}
+
+/// The verdict over one Keep local read. Exit 1 is "not set" unless git's stderr carries
+/// its own `error:`/`fatal:` line (an invalid key): inherited GIT_TRACE* variables put
+/// trace lines on stderr of every run, and the runner's LC_ALL=C keeps the prefixes.
+fn keep_local_answer(out: &GitOutput) -> AppResult<bool> {
+    let stdout = out.stdout_lossy();
+    let diagnosed = out.stderr.lines().any(|line| {
+        let line = line.trim_start();
+        line.starts_with("error:") || line.starts_with("fatal:")
+    });
+    match (out.code, stdout.trim_end_matches(['\r', '\n'])) {
+        (0, "true") => Ok(true),
+        (0, "false") => Ok(false),
+        (1, "") if !diagnosed => Ok(false),
+        _ => Err(AppError::Git {
+            code: out.code,
+            stderr: out.full_failure_text(),
+        }),
+    }
 }
 
 /// Archives/unarchives a branch by setting (or unsetting) a personal,
@@ -468,6 +691,10 @@ pub(crate) async fn set_branch_archived_core(
     name: &str,
     archived: bool,
 ) -> AppResult<()> {
+    // Archiving is held while a publish pushes the branch; unarchiving is not.
+    if archived {
+        refuse_while_publishing(repo_path, name).await?;
+    }
     validate_ref_name(name)?;
     // No current/default-branch refusal here by design: the frontend owns the
     // guard (the current-branch arm is total; the default arm is best-effort,
@@ -503,6 +730,63 @@ fn archive_config_busy(name: &str, archived: bool) -> AppError {
         "Another Git process was saving this repository's settings, so {name} wasn't \
          {verb} — try again."
     ))
+}
+
+/// Marks or unmarks a branch Keep local (local config), so GitDesktop and its MCP
+/// server refuse to push or publish it.
+#[tauri::command]
+pub async fn git_set_branch_keep_local(
+    repo_path: String,
+    name: String,
+    keep_local: bool,
+) -> AppResult<()> {
+    set_branch_keep_local_core(&repo_path, &name, keep_local).await
+}
+
+/// The body of `git_set_branch_keep_local`, with [`set_branch_archived_core`]'s lock
+/// policy. Any local branch may be marked, current and default included. The write is
+/// local scope while [`branch_keep_local`] reads every scope, so only a write that read
+/// confirms returns Ok; one it contradicts is reported and left in place.
+pub(crate) async fn set_branch_keep_local_core(
+    repo_path: &str,
+    name: &str,
+    keep_local: bool,
+) -> AppResult<()> {
+    validate_ref_name(name)?;
+    let key = keep_local_key(name);
+    // `--replace-all` and `--unset-all`: a plain set or `--unset` exits 5 on a key a hand
+    // edit made multi-valued and writes nothing. Exit 5 on unset is "key not found":
+    // already off.
+    let args: &[&str] = if keep_local {
+        &["config", "--replace-all", &key, "true"]
+    } else {
+        &["config", "--unset-all", &key]
+    };
+    let out = run_git_config_write(repo_path, args, DEFAULT_TIMEOUT).await?;
+    if out.code != 0 && (keep_local || out.code != 5) {
+        if is_config_lock_contention(&out.stderr) {
+            let verb = if keep_local { "on" } else { "off" };
+            return Err(config_lock_busy(&format!(
+                "Keep local wasn't turned {verb} for {name} — try again."
+            )));
+        }
+        return Err(AppError::Git {
+            code: out.code,
+            stderr: out.full_failure_text(),
+        });
+    }
+    match (keep_local, branch_keep_local(repo_path, name).await?) {
+        (false, true) => Err(AppError::Command(format!(
+            "Keep local is still on for {name}: it is set outside this repository's own Git \
+             config (a global, system, worktree or included config file), so GitDesktop can't \
+             turn it off here."
+        ))),
+        (true, false) => Err(AppError::Command(format!(
+            "Keep local is still off for {name}: another Git config scope sets it off (a \
+             worktree or included config file), so GitDesktop can't turn it on here."
+        ))),
+        _ => Ok(()),
+    }
 }
 
 /// Agent-session prefix; [`refuse_session_branch_name`] guards case-insensitively, and
@@ -562,9 +846,15 @@ pub(crate) async fn git_rename_branch_core(
     old_name: String,
     new_name: String,
 ) -> AppResult<RenameBranchOutcome> {
+    // git stores and renames a branch literally named `@`, and this is its only in-app exit,
+    // so the old name passes it; `@{…}`, which git expands to another branch, is refused.
     validate_ref_name(&old_name)?;
-    validate_ref_name(&new_name)?;
+    if old_name != "@" {
+        validate_branch_name(&old_name)?;
+    }
+    validate_branch_name(&new_name)?;
     refuse_session_rename(&old_name, &new_name)?;
+    refuse_while_publishing(&repo_path, &old_name).await?;
     // `branch -m` does NOT refuse a branch checked out elsewhere — it retargets that
     // worktree's HEAD silently, which under a running update means renaming the branch
     // out from under it.
@@ -585,17 +875,20 @@ pub(crate) async fn git_rename_branch_core(
         // each skips, logged, and the local-PR one warns.
         Err(e) => Err(e),
     };
-    // The lock's wait reopens the window the check above guards.
+    // The lock's wait reopens the window the check above guards; the publish hold is
+    // re-checked inside the minting hold, past both waits.
     crate::git::update_marker::refuse_if_branch_updating(state, &repo_path, &old_name).await?;
     #[cfg(test)]
     rename_phase(RenamePhase::BeforeGit).await;
     let repo = repo_path.as_str();
     let (old_section, new_section) = (format!("branch.{old_name}"), format!("branch.{new_name}"));
-    run_git_mutating_config_write(
+    let mode = rename_mode(repo, &old_name, &new_name).await?;
+    let renamed = run_minting_write(
         state,
         repo,
-        &["branch", "-m", "--", &old_name, &new_name],
-        DEFAULT_TIMEOUT,
+        &["branch", mode, "--", &old_name, &new_name],
+        &new_name,
+        Some(&old_name),
         |out, held| async move {
             if out.code == 0 || !out.stderr.contains(RENAMED_CONFIG_LEFT_BEHIND) {
                 return Ok(out);
@@ -608,6 +901,7 @@ pub(crate) async fn git_rename_branch_core(
         },
     )
     .await?;
+    full_failure_verdict(renamed)?;
     #[cfg(test)]
     rename_phase(RenamePhase::BeforeMoves).await;
     // Carry the branch's reviewer note over to the new name, keyed by the same identity
@@ -650,6 +944,24 @@ pub(crate) async fn git_rename_branch_core(
     Ok(RenameBranchOutcome { warning })
 }
 
+/// `-M` only for a case-only rename of the last name part (the disk keeps a shared
+/// directory's spelling, so a directory change keeps `-m` and git's refusal), where ref
+/// names can alias ([`refs_can_alias_strict`]; a failed probe keeps `-m`) and no exact ref
+/// [`exact_branch_tip`] has the new name: git reads the old loose ref under the new spelling
+/// and `-m` refuses it. [`run_minting_write`] re-reads the exact ref inside its hold and
+/// falls back to `-m`, so a branch of the new spelling created since this read is refused.
+async fn rename_mode(repo_path: &str, old_name: &str, new_name: &str) -> AppResult<&'static str> {
+    let (old_dir, new_dir) = (old_name.rsplit_once('/'), new_name.rsplit_once('/'));
+    if !is_case_only_rename(old_name, Some(new_name))
+        || old_dir.map(|(dir, _)| dir) != new_dir.map(|(dir, _)| dir)
+        || !refs_can_alias_strict(repo_path).await.unwrap_or(false)
+        || exact_branch_tip(repo_path, new_name).await?.is_some()
+    {
+        return Ok("-m");
+    }
+    Ok("-M")
+}
+
 /// Where a rename can be held from a test: rename lock taken but git not yet run, and git
 /// done but neither app-data move run.
 #[cfg(test)]
@@ -681,11 +993,11 @@ async fn rename_phase(phase: RenamePhase) {
 }
 
 /// If `name` is checked out in a LINKED worktree (one other than `repo_path`
-/// itself), returns that worktree's path. git refuses to delete a branch that's
-/// checked out anywhere, so a caller turns this into an actionable message.
-/// Best-effort: a `worktree list` failure yields `None` and lets git's own error
-/// speak. The `repo_path` checkout is excluded so deleting its *current* branch
-/// isn't misreported here (that path pre-switches, and git errors clearly if not).
+/// itself), returns that worktree's path, which a caller turns into an actionable
+/// message. Best-effort: a `worktree list` failure yields `None`, so in a branch delete
+/// this probe only steers the pre-hold sweep and its message; the delete's guard is the
+/// under-hold [`linked_holder_in`] over a checked listing. The `repo_path` checkout is
+/// excluded so its *current* branch isn't misreported as held by a linked worktree.
 ///
 /// The self-exclusion compares CANONICALIZED spellings (`worktree::canonical_wt_path`, as
 /// `ops::is_listed_worktree` does): git's porcelain prints the resolved path, so a caller
@@ -705,64 +1017,223 @@ async fn worktree_holding_branch(repo_path: &str, name: &str) -> Option<String> 
 /// [`worktree_holding_branch`] with a failed `worktree list` reported as an `Err`, for
 /// a caller with no git refusal behind it to fall back on.
 async fn worktree_holding_branch_checked(repo_path: &str, name: &str) -> AppResult<Option<String>> {
-    use crate::git::ops::{parse_worktree_branches, parse_worktree_paths};
-    use crate::git::worktree::{canonical_wt_path, normalize_wt_path};
+    let porcelain = list_worktrees_porcelain(repo_path).await?;
+    Ok(linked_holder_in(&porcelain, repo_path, name).await)
+}
+
+async fn list_worktrees_porcelain(repo_path: &str) -> AppResult<String> {
     let listed = run_git(
         Some(repo_path),
         &["worktree", "list", "--porcelain"],
         DEFAULT_TIMEOUT,
     )
     .await?;
-    let porcelain = listed.stdout_lossy();
-    let self_norm = normalize_wt_path(repo_path);
-    let self_canon = canonical_wt_path(repo_path);
-    let is_self =
-        |p: &str| normalize_wt_path(p) == self_norm || canonical_wt_path(p) == self_canon;
+    Ok(listed.stdout_lossy())
+}
+
+/// [`worktree_holding_branch_checked`]'s lookup over a `worktree list --porcelain` text
+/// the caller already read, matching by [`holds_branch`].
+async fn linked_holder_in(porcelain: &str, repo_path: &str, name: &str) -> Option<String> {
+    use crate::git::ops::{parse_worktree_branches, parse_worktree_paths};
     // Both parsers emit one entry per `worktree …` stanza in the same list order,
     // so the zip is length-safe and pairs each worktree's path with its branch.
-    Ok(parse_worktree_paths(&porcelain)
+    let candidates: Vec<(String, String)> = parse_worktree_paths(porcelain)
         .into_iter()
-        .zip(parse_worktree_branches(&porcelain))
-        .find(|(path, branch)| branch == name && !is_self(path))
-        .map(|(path, _)| path))
+        .zip(parse_worktree_branches(porcelain))
+        .filter(|(path, branch)| {
+            eq_ignoring_case(branch, name) && !is_this_checkout(repo_path, path)
+        })
+        .collect();
+    for (path, branch) in candidates {
+        if holds_branch(repo_path, &branch, name).await {
+            return Some(path);
+        }
+    }
+    None
+}
+
+/// Whether the listed worktree `path` is `repo_path`'s own checkout.
+fn is_this_checkout(repo_path: &str, path: &str) -> bool {
+    use crate::git::worktree::{canonical_wt_path, normalize_wt_path};
+    normalize_wt_path(path) == normalize_wt_path(repo_path)
+        || canonical_wt_path(path) == canonical_wt_path(repo_path)
+}
+
+/// Whether two branch spellings are equal under Unicode lowercasing, as NTFS folds
+/// non-ASCII letters too. Folded per character: a filesystem's table has no context
+/// rules, and `str::to_lowercase`'s final-sigma rule would pair the wrong names.
+pub(crate) fn eq_ignoring_case(a: &str, b: &str) -> bool {
+    a.eq_ignore_ascii_case(b)
+        || a.chars()
+            .flat_map(char::to_lowercase)
+            .eq(b.chars().flat_map(char::to_lowercase))
+}
+
+/// Whether a checkout on `holder` holds the branch `target`: the same name, or one equal
+/// ignoring case by [`holder_spelling_holds`]'s verdict over the holder's exact ref and
+/// its loose read (`show-ref --verify`). A failed spawn of either read counts as holding;
+/// a `show-ref` that exits non-zero reads no ref. Every compare that decides whether a
+/// ref may be deleted or moved without its checkout uses this rule, never a plain
+/// equality; a write through a holder's checkout also needs its HEAD at the branch's tip
+/// read under that checkout's hold, a spelling [`writes_through_another_spelling`]
+/// accepts, and for another spelling a store whose names alias
+/// ([`spelling_reaches_branch`]).
+pub(crate) async fn holds_branch(repo_path: &str, holder: &str, target: &str) -> bool {
+    if holder == target {
+        return true;
+    }
+    if !eq_ignoring_case(holder, target) {
+        return false;
+    }
+    let Ok(exact) = exact_branch_tip(repo_path, holder).await else {
+        return true;
+    };
+    let shown = shown_branch_tip(repo_path, holder).await;
+    let can_alias = exact.is_none() && matches!(shown, Ok(None)) && refs_can_alias(repo_path).await;
+    holder_spelling_holds(exact.as_deref(), &shown, can_alias)
+}
+
+/// [`holds_branch`]'s verdict for a case-only holder spelling. With an exact ref it holds
+/// unless its loose read is that same tip. Without one it holds when that read finds a ref,
+/// fails to spawn, or finds none where refs can alias (`can_alias`, read only then): a
+/// bare write of the target makes a loose file that the holder's spelling then reads, as
+/// for a target stored packed after the checkout.
+fn holder_spelling_holds(
+    exact: Option<&str>,
+    shown: &AppResult<Option<String>>,
+    can_alias: bool,
+) -> bool {
+    match (exact, shown) {
+        (Some(exact), Ok(Some(shown))) => shown != exact,
+        (Some(_), _) => true,
+        (None, Ok(None)) => can_alias,
+        (None, _) => true,
+    }
 }
 
 /// The refusal for a checkout, this one included, whose rebase or bisect is working on
-/// `branch`, or whose `rebase --update-refs` will move it. Such a checkout reads as
-/// detached in `worktree list`, and `update-ref` moves the ref under it where
-/// `branch -f` refuses, so every admin dir under the common dir is read the way git's
+/// `branch`, or whose `rebase --update-refs` will move it. Such a checkout usually reads
+/// as detached in `worktree list` (a bisect before its first good commit, or started with
+/// `--no-checkout`, still lists on the branch), and `update-ref` moves the ref under it
+/// where `branch -f` refuses, so every admin dir under the common dir is read the way git's
 /// own checked-out test reads them. Fails closed: a marker that exists but can't be read
-/// is an `Err`.
-async fn branch_operation_refusal(repo_path: &str, branch: &str) -> AppResult<Option<String>> {
-    use crate::git::ops::parse_worktree_paths;
-    use crate::git::worktree::canonical_wt_path;
-    let git_dir = |which: &'static str| async move {
-        run_git(
-            Some(repo_path),
-            &["rev-parse", "--path-format=absolute", which],
-            DEFAULT_TIMEOUT,
-        )
-        .await
-        .map(|out| {
-            out.stdout_lossy()
-                .trim_end_matches(['\r', '\n'])
-                .to_string()
-        })
-    };
-    let common = std::path::PathBuf::from(git_dir("--git-common-dir").await?);
-    let own_admin = canonical_wt_path(&git_dir("--absolute-git-dir").await?);
-    // Checkout paths are shown in git's own spelling: the porcelain lists the main
-    // checkout first, and a linked one is matched to its entry by canonical path.
-    let listed = run_git(
+/// is an `Err`. `verb` ends the sentence ("before {verb} {branch}.").
+pub(crate) async fn branch_operation_refusal(
+    repo_path: &str,
+    branch: &str,
+    verb: &str,
+) -> AppResult<Option<String>> {
+    let dirs = read_git_dirs(repo_path).await?;
+    let porcelain = list_worktrees_porcelain(repo_path).await?;
+    operation_refusal(repo_path, &porcelain, &dirs, branch, verb).await
+}
+
+/// [`operation_refusal_in`] with each case-only spelling it stops at resolved through
+/// [`holds_branch`]. With none recorded, which is the common path, it spawns nothing.
+async fn operation_refusal(
+    repo_path: &str,
+    porcelain: &str,
+    dirs: &GitDirs,
+    branch: &str,
+    verb: &str,
+) -> AppResult<Option<String>> {
+    // Capped, since markers are re-read each round and one rewritten meanwhile could
+    // keep minting new spellings; hitting the cap fails closed.
+    let mut resolved = Vec::new();
+    for _ in 0..OPERATION_RESOLVE_ROUNDS {
+        match operation_refusal_in(porcelain, dirs, branch, verb, &resolved)? {
+            OperationCheck::Clear => return Ok(None),
+            OperationCheck::Refuse(refusal) => return Ok(Some(refusal)),
+            OperationCheck::Resolve(spelling) => {
+                let holds = holds_branch(repo_path, &spelling, branch).await;
+                resolved.push((spelling, holds));
+            }
+        }
+    }
+    Err(AppError::Command(format!(
+        "Couldn't tell whether a rebase or bisect is working on {branch}: too many \
+         spellings of it are recorded. Nothing was changed."
+    )))
+}
+
+/// How many scans [`operation_refusal`] runs; each scan that stops on a case-only
+/// spelling resolves it, and the last one gives up after resolving, without another scan.
+const OPERATION_RESOLVE_ROUNDS: usize = 16;
+
+/// What [`operation_refusal_in`] found.
+enum OperationCheck {
+    Clear,
+    Refuse(String),
+    /// A recorded spelling equal to the branch ignoring case and not in `resolved` yet:
+    /// the scan stops there; the caller resolves it through [`holds_branch`] and scans
+    /// again with the verdict.
+    Resolve(String),
+}
+
+/// The admin dirs [`branch_operation_refusal`] reads markers under: the common dir, and
+/// this checkout's own admin dir in canonical form.
+struct GitDirs {
+    common: std::path::PathBuf,
+    own_admin: String,
+}
+
+/// Both git dirs from one `rev-parse`, which prints them one per line in argument order.
+async fn read_git_dirs(repo_path: &str) -> AppResult<GitDirs> {
+    let out = run_git(
         Some(repo_path),
-        &["worktree", "list", "--porcelain"],
+        &[
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-common-dir",
+            "--absolute-git-dir",
+        ],
         DEFAULT_TIMEOUT,
     )
     .await?;
-    let listed = parse_worktree_paths(&listed.stdout_lossy());
+    parse_git_dirs(&out.stdout_lossy())
+}
+
+/// [`read_git_dirs`]'s two lines; an empty, missing or extra line is the `Err`. git prints
+/// a path's newline unescaped, so more than two lines can't be split into the two dirs.
+fn parse_git_dirs(text: &str) -> AppResult<GitDirs> {
+    let text = text.strip_suffix('\n').unwrap_or(text);
+    let lines: Vec<&str> = text
+        .split('\n')
+        .map(|line| line.strip_suffix('\r').unwrap_or(line))
+        .collect();
+    match lines.as_slice() {
+        [common, own_admin] if !common.is_empty() && !own_admin.is_empty() => Ok(GitDirs {
+            common: std::path::PathBuf::from(common),
+            own_admin: crate::git::worktree::canonical_wt_path(own_admin),
+        }),
+        _ => Err(AppError::Command(
+            "git did not report this checkout's git directory.".to_string(),
+        )),
+    }
+}
+
+/// [`branch_operation_refusal`] over a `worktree list --porcelain` text and git dirs the
+/// caller already read. A recorded name matches `branch` when it is the same, or a
+/// case-only spelling whose [`holds_branch`] verdict `resolved` carries as true.
+fn operation_refusal_in(
+    porcelain: &str,
+    dirs: &GitDirs,
+    branch: &str,
+    verb: &str,
+    resolved: &[(String, bool)],
+) -> AppResult<OperationCheck> {
+    use crate::git::ops::parse_worktree_paths;
+    use crate::git::worktree::canonical_wt_path;
+    let GitDirs { common, own_admin } = dirs;
+    // Checkout paths are shown in git's own spelling: the porcelain lists the main
+    // checkout first, and a linked one is matched to its entry by canonical path.
+    let listed = parse_worktree_paths(porcelain);
+    // git reads the head-name, update-refs and BISECT_START markers back stripping only
+    // the line ending; a branch name may start or end in non-ASCII whitespace, which
+    // `trim` would drop.
     let read = |path: std::path::PathBuf| -> AppResult<Option<String>> {
         match std::fs::read_to_string(path) {
-            Ok(text) => Ok(Some(text.trim().to_string())),
+            Ok(text) => Ok(Some(text.trim_end_matches(['\r', '\n']).to_string())),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e.into()),
         }
@@ -798,20 +1269,65 @@ async fn branch_operation_refusal(repo_path: &str, branch: &str) -> AppResult<Op
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(e.into()),
     }
-    let on_branch = |line: &str| line.trim().strip_prefix("refs/heads/") == Some(branch);
+    // `Err(spelling)`: a case-only spelling with no verdict yet.
+    let matches = |name: &str| -> Result<bool, String> {
+        if name == branch {
+            Ok(true)
+        } else if eq_ignoring_case(name, branch) {
+            resolved
+                .iter()
+                .find(|(n, _)| n == name)
+                .map(|&(_, holds)| holds)
+                .ok_or_else(|| name.to_string())
+        } else {
+            Ok(false)
+        }
+    };
+    let on_branch = |line: &str| line.strip_prefix("refs/heads/").map_or(Ok(false), matches);
     for (admin, checkout) in admins {
         let rebase_merge = admin.join("rebase-merge");
-        let rebasing = read(rebase_merge.join("head-name"))?.is_some_and(|h| on_branch(&h))
-            || read(admin.join("rebase-apply").join("head-name"))?.is_some_and(|h| on_branch(&h));
+        // The apply backend's head-name is read only when the merge backend's misses.
+        let mut rebasing = false;
+        for head_name in [
+            rebase_merge.join("head-name"),
+            admin.join("rebase-apply").join("head-name"),
+        ] {
+            if let Some(line) = read(head_name)? {
+                match on_branch(&line) {
+                    Ok(hit) => rebasing = hit,
+                    Err(spelling) => return Ok(OperationCheck::Resolve(spelling)),
+                }
+            }
+            if rebasing {
+                break;
+            }
+        }
         // Triplets of lines: the ref, then its before and after oids.
-        let updating = read(rebase_merge.join("update-refs"))?
-            .is_some_and(|text| text.lines().step_by(3).any(on_branch));
+        let mut updating = false;
+        for line in read(rebase_merge.join("update-refs"))?
+            .unwrap_or_default()
+            .lines()
+            .step_by(3)
+        {
+            match on_branch(line) {
+                Ok(false) => {}
+                Ok(true) => {
+                    updating = true;
+                    break;
+                }
+                Err(spelling) => return Ok(OperationCheck::Resolve(spelling)),
+            }
+        }
         // `BISECT_START` holds the short name the bisect started on.
-        let bisecting = read(admin.join("BISECT_START"))?.as_deref() == Some(branch);
+        let bisecting = match read(admin.join("BISECT_START"))?.map(|name| matches(&name)) {
+            None => false,
+            Some(Ok(hit)) => hit,
+            Some(Err(spelling)) => return Ok(OperationCheck::Resolve(spelling)),
+        };
         if !rebasing && !updating && !bisecting {
             continue;
         }
-        let place = if canonical_wt_path(&admin.to_string_lossy()) == own_admin {
+        let place = if canonical_wt_path(&admin.to_string_lossy()) == *own_admin {
             "here".to_string()
         } else {
             let at = checkout.unwrap_or_else(|| admin.to_string_lossy().into_owned());
@@ -822,11 +1338,11 @@ async fn branch_operation_refusal(repo_path: &str, branch: &str) -> AppResult<Op
             (false, true) => ("is part of a rebase", "finish or abort that rebase"),
             (false, false) => ("is being bisected", "end that bisect (git bisect reset)"),
         };
-        return Ok(Some(format!(
-            "{branch} {what} {place} — {remedy} before resetting {branch}."
+        return Ok(OperationCheck::Refuse(format!(
+            "{branch} {what} {place} — {remedy} before {verb} {branch}."
         )));
     }
-    Ok(None)
+    Ok(OperationCheck::Clear)
 }
 
 /// Arbitrates a `worktree_holding_branch` hit that turns out to be an UPDATE's hidden
@@ -890,65 +1406,527 @@ async fn update_holder_refusal(
     }
 }
 
+/// What a branch delete did. `TipMoved` is returned only to a caller that pinned the
+/// tip, and under it nothing was deleted. The TS mirror is `DeleteBranchOutcome` in
+/// `src/lib/git/api/branches.ts`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(
+    tag = "status",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum DeleteBranchOutcome {
+    /// `tip` is the commit the ref pointed at when it was deleted, the one Restore needs;
+    /// `kept_local` and `upstream` are its Keep local mark and upstream as read under the
+    /// delete's lock (see [`RefDeleteAt::Deleted`]).
+    Deleted {
+        tip: String,
+        kept_local: bool,
+        upstream: Option<String>,
+    },
+    TipMoved {
+        expected: String,
+        actual: String,
+    },
+}
+
+/// A caller-supplied tip pin in the form the compare reads: a full object id (40 or 64
+/// hex), lowercased. `update-ref` resolves a short old value as a rev and an empty one
+/// skips its compare, so anything else is refused before git runs.
+pub(crate) fn full_object_id(id: &str) -> AppResult<String> {
+    if !matches!(id.len(), 40 | 64) || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(AppError::InvalidArgument(
+            "expected tip must be a full commit id (40 or 64 hex characters)".into(),
+        ));
+    }
+    Ok(id.to_ascii_lowercase())
+}
+
 /// Force-deletes a local branch (the UI confirms first, GitHub Desktop style).
 #[tauri::command]
 pub async fn git_delete_branch(
     state: State<'_, AppState>,
     repo_path: String,
     name: String,
-) -> AppResult<()> {
-    git_delete_branch_core(&state, repo_path, name).await
+    expected_tip: Option<String>,
+) -> AppResult<DeleteBranchOutcome> {
+    git_delete_branch_core(&state, repo_path, name, expected_tip).await
+}
+
+/// The refusal for a branch checked out in a linked worktree; a test pins its wording.
+fn checked_out_elsewhere(name: &str, path: &str) -> AppError {
+    AppError::Command(format!(
+        "{name} is checked out in the worktree at {path} — remove that worktree \
+         (or switch it to another branch) before deleting {name}."
+    ))
 }
 
 pub(crate) async fn git_delete_branch_core(
     state: &AppState,
     repo_path: String,
     name: String,
-) -> AppResult<()> {
-    validate_ref_name(&name)?;
+    expected_tip: Option<String>,
+) -> AppResult<DeleteBranchOutcome> {
+    git_delete_branch_within(state, repo_path, name, expected_tip, LOCK_WAIT_TIMEOUT).await
+}
+
+/// The label of both of the delete's holds, so a waiter behind either reads one name.
+const BRANCH_DELETE_HOLDER: &str = "a branch delete";
+
+/// [`git_delete_branch_core`] with both domain waits bounded by `lock_wait`, so a test
+/// holding a domain passes `Duration::ZERO` to get `Busy` at once.
+pub(crate) async fn git_delete_branch_within(
+    state: &AppState,
+    repo_path: String,
+    name: String,
+    expected_tip: Option<String>,
+    lock_wait: std::time::Duration,
+) -> AppResult<DeleteBranchOutcome> {
+    validate_branch_name(&name)?;
+    let expected = expected_tip.as_deref().map(full_object_id).transpose()?;
     // Two halves of one window: the marker covers an update that has minted but not yet
     // registered its checkout (the `worktree add` is the long part), the porcelain arm
     // below covers it once registered. Heal-free — the healing lives in the claim arm.
     crate::git::update_marker::refuse_if_branch_updating_no_heal(state, &repo_path, &name).await?;
-    // Pre-mutation guard: git's own refusal for a branch checked out in a worktree
-    // is terse. Detect the holding worktree here — shared by every caller, not just
-    // the switcher's UI guard — and surface an actionable message.
+    // Best-effort pre-hold probe, so a dead update's hidden checkout is swept OUTSIDE the
+    // hold (its removal runs in the admin domain); the guards re-run under the hold.
     if let Some(path) = worktree_holding_branch(&repo_path, &name).await {
-        // An update's hidden checkout is nothing the user can act on by that path, so
-        // it takes its own arm: refused while live, swept and re-probed once dead.
-        let checked_out = |path: String| {
-            AppError::Command(format!(
-                "{name} is checked out in the worktree at {path} — remove that worktree \
-                 (or switch it to another branch) before deleting {name}."
-            ))
-        };
         if !clear_update_holder(state, &repo_path, &name, &path).await? {
-            return Err(checked_out(path));
+            return Err(checked_out_elsewhere(&name, &path));
         }
         // A holder found there after the sweep gets the update refusal when its marker
         // proves it live or dead; otherwise the caller's own message.
         if let Some(path) = worktree_holding_branch(&repo_path, &name).await {
             return Err(update_holder_refusal(state, &repo_path, &name, &path)
                 .await
-                .unwrap_or_else(|| checked_out(path)));
+                .unwrap_or_else(|| checked_out_elsewhere(&name, &path)));
         }
     }
+
+    // ADMIN, then WORKING-TREE, both held across the tip read, the guards and the
+    // delete; the primitive takes the config-write mutex inside them, after the tip read.
+    // ADMIN keeps a worktree add from checking the branch out meanwhile. Taken after the
+    // sweep, whose claim try-acquires ADMIN and would lose to this hold. Every spawn
+    // under them is lock-free, since `run_git_mutating*` re-acquires these domains.
     let repo = repo_path.as_str();
-    let local = name.as_str();
-    run_git_mutating_config_write(
-        state,
-        repo,
-        &["branch", "-D", "--", &name],
-        DEFAULT_TIMEOUT,
-        |out, held| async move {
-            if out.code == 0 {
-                remove_deleted_branch_section(&held, repo, local).await;
-            }
-            Ok(out)
+    let admin = state.worktree_admin_lock(repo).await;
+    let _admin = acquire_repo_lock(&admin, lock_wait, BRANCH_DELETE_HOLDER).await?;
+    let domain = state.working_tree_lock(repo).await;
+    let _guard = acquire_repo_lock(&domain, lock_wait, BRANCH_DELETE_HOLDER).await?;
+    // git's own text for a missing branch.
+    let not_found = || AppError::Git {
+        code: 1,
+        stderr: format!("error: branch '{name}' not found"),
+    };
+    let Some(tip) = exact_branch_tip(repo, &name).await? else {
+        return Err(not_found());
+    };
+    if let Some(expected) = expected.as_ref().filter(|expected| **expected != tip) {
+        return Ok(DeleteBranchOutcome::TipMoved {
+            expected: expected.clone(),
+            actual: tip,
+        });
+    }
+    match delete_branch_ref_at(state, repo, &name, &tip).await? {
+        RefDeleteAt::Deleted {
+            kept_local,
+            upstream,
+        } => Ok(DeleteBranchOutcome::Deleted {
+            tip,
+            kept_local,
+            upstream,
+        }),
+        RefDeleteAt::Moved { actual: None } => Err(not_found()),
+        RefDeleteAt::Moved {
+            actual: Some(actual),
+        } => match expected {
+            Some(expected) => Ok(DeleteBranchOutcome::TipMoved { expected, actual }),
+            // KEEP IN STEP: the "… — nothing was <verb>." family of the reset's
+            // ref-move refusal below, ops.rs's `RESET_HEAD_MOVED` and commit.rs's
+            // `UNDO_HEAD_MOVED`.
+            None => Err(AppError::Git {
+                code: 1,
+                stderr: format!("{name} changed since you confirmed — nothing was deleted."),
+            }),
         },
+    }
+}
+
+/// The commit `refs/heads/<name>` points at, `None` only from a run that listed no ref
+/// of exactly that name; a failed run, or the ref listed without a commit, is an `Err`.
+/// Unlike `rev-parse --verify`, the pattern takes neither a case variant nor the
+/// `refs/heads/refs/heads/<name>` fallback, but it lists `<name>/…` children, so only the
+/// exact line counts. A symbolic ref reads as its target's commit; a dangling one, and a
+/// broken loose ref (git only warns and exits 0), read as absent.
+pub(crate) async fn exact_branch_tip(repo_path: &str, name: &str) -> AppResult<Option<String>> {
+    let full_ref = branch_full_ref(name)?;
+    let out = run_git(
+        Some(repo_path),
+        &[
+            "for-each-ref",
+            "--format=%(refname)%00%(objectname)",
+            &full_ref,
+        ],
+        DEFAULT_TIMEOUT,
     )
     .await?;
+    match exact_ref_field(&out.stdout_lossy(), &full_ref) {
+        None => Ok(None),
+        Some("") => Err(AppError::Command(format!(
+            "git listed {full_ref} without a commit id."
+        ))),
+        Some(oid) => Ok(Some(oid.to_string())),
+    }
+}
+
+/// The field after the NUL on the `for-each-ref` line whose refname is exactly
+/// `full_ref`. An exact line without a NUL reads as an empty field, so the caller
+/// refuses it rather than skipping it.
+fn exact_ref_field<'a>(stdout: &'a str, full_ref: &str) -> Option<&'a str> {
+    stdout.lines().find_map(|line| {
+        let (refname, field) = line.split_once('\0').unwrap_or((line, ""));
+        (refname == full_ref).then_some(field)
+    })
+}
+
+/// `refs/heads/<name>` for the delete's tip read and its `update-ref` target, never a
+/// refspec; the name is validated here as well as at every entry point, as a branch
+/// name, since a rev expression (`feat~1`) would resolve under `refs/heads/` to another
+/// commit.
+fn branch_full_ref(name: &str) -> AppResult<String> {
+    validate_branch_name(name)?;
+    Ok(format!("refs/heads/{name}"))
+}
+
+/// The display form of `full_ref`'s upstream, from the exact `for-each-ref` line (the
+/// pattern also lists `<name>/…` children); `None` for a failed run, no exact line or
+/// no upstream. The full atom, never `:short`, which a same-named tag turns into
+/// `remotes/<remote>/<branch>`.
+async fn deleted_branch_upstream(repo_path: &str, full_ref: &str) -> Option<String> {
+    let out = run_git(
+        Some(repo_path),
+        &[
+            "for-each-ref",
+            "--format=%(refname)%00%(upstream)",
+            full_ref,
+        ],
+        DEFAULT_TIMEOUT,
+    )
+    .await
+    .ok()?;
+    exact_ref_field(&out.stdout_lossy(), full_ref).and_then(upstream_display)
+}
+
+/// A full upstream ref stripped of exactly `refs/remotes/`, else exactly `refs/heads/`
+/// (a local upstream); any other shape, or nothing left after the strip, is `None`.
+fn upstream_display(full: &str) -> Option<String> {
+    full.strip_prefix("refs/remotes/")
+        .or_else(|| full.strip_prefix("refs/heads/"))
+        .filter(|rest| !rest.is_empty())
+        .map(str::to_string)
+}
+
+/// What [`delete_branch_ref_at`] did with the ref.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum RefDeleteAt {
+    /// Its Keep local mark (`true` when the read failed) and its upstream's display form
+    /// (`None` when unset or unreadable), read after the first guard pass and before the
+    /// delete, under the config-write mutex.
+    Deleted {
+        kept_local: bool,
+        upstream: Option<String>,
+    },
+    /// The ref no longer pointed at the tip, so nothing was deleted; `None` = it is gone.
+    Moved { actual: Option<String> },
+}
+
+/// Deletes `refs/heads/<name>` only while it still points at `tip`, then drops its
+/// `branch.<name>` section. The caller holds ADMIN, which excludes the app's PR checkout
+/// switches; the guards run under the config-write mutex its other plain switches hold,
+/// before the delete, where a hit or a failed read refuses, and after it, where either
+/// puts the ref back at `tip`. Out of reach: gh's `pr checkout`, the MCP server, a second
+/// instance and a terminal. A failed put-back keeps the section for the next commit of a
+/// checkout left unborn on the exact name: the put-back runs only on a failed read or the
+/// name in use: claimed, checked out, under an operation, or a checkout's HEAD moved off `tip`.
+pub(crate) async fn delete_branch_ref_at(
+    state: &AppState,
+    repo_path: &str,
+    name: &str,
+    tip: &str,
+) -> AppResult<RefDeleteAt> {
+    refuse_while_publishing(repo_path, name).await?;
+    #[cfg(test)]
+    delete_phase(DeletePhase::BeforeGuards).await;
+    // `--no-deref`: on a symbolic ref git would otherwise delete the TARGET branch and
+    // leave the alias dangling. The old-value compare still reads the resolved commit.
+    let full_ref = branch_full_ref(name)?;
+    // The guards run inside the mutex, whose wait is unbounded, so a checkout landing
+    // during that wait is still seen; each is a read that takes no lock of its own.
+    with_config_write_lock(repo_path, |held| async move {
+        // The mutex wait reopens the publish window the check above guards.
+        refuse_while_publishing(repo_path, name).await?;
+        let (mut git_dirs, mut heads) = (None, None);
+        refuse_if_branch_in_use(state, repo_path, name, tip, &mut git_dirs, &mut heads).await?;
+        #[cfg(test)]
+        delete_phase(DeletePhase::BeforeDelete).await;
+        // What the delete removes, read by name after the guards and under the mutex;
+        // neither read can fail the delete.
+        let kept_local = branch_keep_local(repo_path, name).await.unwrap_or(true);
+        let upstream = deleted_branch_upstream(repo_path, &full_ref).await;
+        let out = run_git_raw(
+            Some(repo_path),
+            &["update-ref", "--no-deref", "-d", &full_ref, tip],
+            DEFAULT_TIMEOUT,
+        )
+        .await?;
+        if out.code == 0 {
+            #[cfg(test)]
+            delete_phase(DeletePhase::AfterDelete).await;
+            // No lock excludes a checkout by another process (the out-of-reach list
+            // above), so the reads run again; a failed read counts as a hit.
+            if let Err(refusal) =
+                refuse_if_branch_in_use(state, repo_path, name, tip, &mut git_dirs, &mut heads)
+                    .await
+            {
+                if restore_deleted_ref(repo_path, &full_ref, tip, &refusal).await {
+                    return Err(refusal);
+                }
+                // The section stays (see the contract above).
+                return Ok(RefDeleteAt::Deleted {
+                    kept_local,
+                    upstream,
+                });
+            }
+            // `update-ref -d` leaves `branch.<name>.*` behind, where `branch -D` drops it.
+            remove_deleted_branch_section(&held, repo_path, name).await;
+            return Ok(RefDeleteAt::Deleted {
+                kept_local,
+                upstream,
+            });
+        }
+        // A failed delete reads as moved only when the ref really moved; a stale ref
+        // `.lock` keeps git's own error.
+        match exact_branch_tip(repo_path, name).await? {
+            Some(now) if now == tip => Err(AppError::Git {
+                code: out.code,
+                stderr: out.full_failure_text(),
+            }),
+            actual => Ok(RefDeleteAt::Moved { actual }),
+        }
+    })
+    .await
+}
+
+/// [`delete_branch_ref_at`]'s guards, in order: an update marker claiming `name`, a
+/// linked worktree holding it, the current branch, a checkout whose HEAD was `tip` in the
+/// previous pass and changed since, or that arrived on or switched onto a case variant of
+/// the name, a rebase or bisect working on it. Shared by both passes so they refuse alike;
+/// a failed read is the `Err` too. The marker read heals nothing and reads no ref. Each
+/// pass lists the worktrees afresh; `git_dirs` is resolved by the first pass that reaches
+/// the operation check and reused after it, and `heads` carries each pass's stanzas
+/// (path, HEAD and branch line) to the next.
+async fn refuse_if_branch_in_use(
+    state: &AppState,
+    repo_path: &str,
+    name: &str,
+    tip: &str,
+    git_dirs: &mut Option<GitDirs>,
+    heads: &mut Option<Vec<ListedHead>>,
+) -> AppResult<()> {
+    crate::git::update_marker::refuse_if_branch_updating_no_heal(state, repo_path, name).await?;
+    let porcelain = list_worktrees_porcelain(repo_path).await?;
+    let before = heads.replace(worktree_heads(&porcelain));
+    let here = || {
+        AppError::Command(format!(
+            "{name} is checked out here — switch to another branch before deleting {name}."
+        ))
+    };
+    // Never swept here: a holder that registered or died since the caller's probe
+    // refuses, and a retry sweeps a dead one.
+    if let Some(path) = linked_holder_in(&porcelain, repo_path, name).await {
+        return Err(update_holder_refusal(state, repo_path, name, &path)
+            .await
+            .unwrap_or_else(|| checked_out_elsewhere(name, &path)));
+    }
+    if let Some(current) = current_branch_name(repo_path).await? {
+        if holds_branch(repo_path, &current, name).await {
+            return Err(here());
+        }
+    }
+    // A checkout that was at `tip` and whose HEAD changed across the delete, or that
+    // arrived on a case variant of the name, may have been reading the deleted ref under a
+    // spelling no name rule saw. An unrelated checkout at that same commit that commits
+    // inside the window refuses too, which fails safe.
+    if let (Some(before), Some(after)) = (before.as_deref(), heads.as_deref()) {
+        if let Some((path, how)) = head_moved_in(before, after, name, tip) {
+            let this = is_this_checkout(repo_path, path);
+            return Err(match (how, this) {
+                (HeadMove::Arrived, true) => here(),
+                (HeadMove::Arrived, false) => checked_out_elsewhere(name, path),
+                (HeadMove::Moved, true) => AppError::Command(format!(
+                    "{name} wasn't deleted: this checkout moved to another commit while the \
+                     delete ran, and it may have been using {name}. Try again."
+                )),
+                (HeadMove::Moved, false) => AppError::Command(format!(
+                    "{name} wasn't deleted: the checkout at {path} moved to another commit \
+                     while the delete ran, and it may have been using {name}. Try again."
+                )),
+            });
+        }
+    }
+    if git_dirs.is_none() {
+        *git_dirs = Some(read_git_dirs(repo_path).await?);
+    }
+    if let Some(dirs) = git_dirs.as_ref() {
+        if let Some(refusal) =
+            operation_refusal(repo_path, &porcelain, dirs, name, "deleting").await?
+        {
+            return Err(AppError::Command(refusal));
+        }
+    }
     Ok(())
+}
+
+/// One `worktree list --porcelain` stanza: its path, its `HEAD` line value (all zeros for
+/// an unresolvable HEAD; absent for a bare entry) and its `branch` line value (absent
+/// when detached or bare).
+#[derive(Debug, PartialEq, Eq)]
+struct ListedHead {
+    path: String,
+    head: Option<String>,
+    branch: Option<String>,
+}
+
+/// Each stanza of a `worktree list --porcelain` text, in list order.
+fn worktree_heads(porcelain: &str) -> Vec<ListedHead> {
+    let mut heads: Vec<ListedHead> = Vec::new();
+    for line in porcelain.lines().map(|line| line.trim_end_matches('\r')) {
+        if let Some(path) = line.strip_prefix("worktree ") {
+            heads.push(ListedHead {
+                path: path.to_string(),
+                head: None,
+                branch: None,
+            });
+        } else if let Some(last) = heads.last_mut() {
+            if let Some(head) = line.strip_prefix("HEAD ") {
+                last.head = Some(head.to_string());
+            } else if let Some(branch) = line.strip_prefix("branch ") {
+                last.branch = Some(branch.to_string());
+            }
+        }
+    }
+    heads
+}
+
+/// Which of [`head_moved_in`]'s reasons fired.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HeadMove {
+    /// The checkout is (new, or with a changed branch line) on a case variant of the name.
+    Arrived,
+    /// The checkout's HEAD was the deleted tip and changed, under the same branch line.
+    Moved,
+}
+
+/// The worktree in `after` whose HEAD value differs from its `before` entry (matched by
+/// path) where that entry's HEAD was `tip`, or that is (new, or with a changed branch
+/// line) on a branch equal to `name` ignoring case. An arrival outranks a move, within one
+/// stanza and across stanzas, since it is the stronger evidence the name was in use.
+fn head_moved_in<'a>(
+    before: &[ListedHead],
+    after: &'a [ListedHead],
+    name: &str,
+    tip: &str,
+) -> Option<(&'a str, HeadMove)> {
+    let mut moved_first = None;
+    for now in after {
+        let was = before.iter().find(|was| was.path == now.path);
+        let on_name = now
+            .branch
+            .as_deref()
+            .and_then(|branch| branch.strip_prefix("refs/heads/"))
+            .is_some_and(|branch| eq_ignoring_case(branch, name));
+        if on_name && was.is_none_or(|was| was.branch != now.branch) {
+            return Some((now.path.as_str(), HeadMove::Arrived));
+        }
+        let moved = was.is_some_and(|was| was.head.as_deref() == Some(tip) && was.head != now.head);
+        if moved && moved_first.is_none() {
+            moved_first = Some((now.path.as_str(), HeadMove::Moved));
+        }
+    }
+    moved_first
+}
+
+/// Re-creates `full_ref` at `tip` only while no ref of that name exists: an all-zero
+/// old value is git's "must not exist" (leaving the old value out would skip the
+/// compare), so a name taken again since the delete is never overwritten. `false` is
+/// logged with the `refusal` that asked for the restore.
+async fn restore_deleted_ref(
+    repo_path: &str,
+    full_ref: &str,
+    tip: &str,
+    refusal: &AppError,
+) -> bool {
+    let absent = "0".repeat(tip.len());
+    match run_git_raw(
+        Some(repo_path),
+        &[
+            "update-ref",
+            "--no-deref",
+            "-m",
+            "restored: in use during delete",
+            full_ref,
+            tip,
+            &absent,
+        ],
+        DEFAULT_TIMEOUT,
+    )
+    .await
+    {
+        Ok(out) if out.code == 0 => true,
+        Ok(out) => {
+            eprintln!(
+                "gitdesktop: branch restore after delete failed ({refusal}): {}",
+                out.stderr.trim()
+            );
+            false
+        }
+        Err(e) => {
+            eprintln!("gitdesktop: branch restore after delete failed ({refusal}): {e}");
+            false
+        }
+    }
+}
+
+/// Where a branch delete can be held from a test: before the config-write mutex and
+/// the guards under it, between those guards and the compare-and-delete, and after a
+/// delete that landed, before the reads that run again.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DeletePhase {
+    BeforeGuards,
+    BeforeDelete,
+    AfterDelete,
+}
+
+#[cfg(test)]
+pub(crate) type DeletePhaseHook = std::sync::Arc<
+    dyn Fn(DeletePhase) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
+        + Send
+        + Sync,
+>;
+
+#[cfg(test)]
+tokio::task_local! {
+    /// Awaited at each [`DeletePhase`] of the delete it is scoped to, so a test can act
+    /// on the repository at that point.
+    pub(crate) static DELETE_PHASE_HOOK: DeletePhaseHook;
+}
+
+#[cfg(test)]
+async fn delete_phase(phase: DeletePhase) {
+    if let Ok(wait) = DELETE_PHASE_HOOK.try_with(|hook| hook(phase)) {
+        wait.await;
+    }
 }
 
 /// git's text when `branch -m` moved the ref but lost `.git/config.lock`: exit 128,
@@ -979,9 +1957,9 @@ async fn repair_branch_section(held: &ConfigWriteHeld, repo_path: &str, args: &[
     }
 }
 
-/// `branch -D` exits 0 when it loses `.git/config.lock` (measured, git 2.51.1): the
-/// ref is gone but `branch.<name>.*` survives, to resurface on the next branch of that
-/// name. Best-effort, since the delete itself succeeded.
+/// Drops `branch.<name>.*` after the ref itself was deleted, so it can't resurface on
+/// the next branch of that name: `update-ref -d` never touches it. Best-effort, since
+/// the delete itself succeeded.
 pub(crate) async fn remove_deleted_branch_section(
     held: &ConfigWriteHeld,
     repo_path: &str,
@@ -1135,28 +2113,110 @@ pub(crate) async fn direct_tracking_target(
         .then_some(full)
 }
 
-/// Deletes a branch on a remote via `git push <remote> --delete`, authenticating
-/// with the same one-shot provider-CLI credential entries `git_push` uses (so a
-/// stale ambient credential can't shadow the signed-in CLI's identity). git prunes
-/// the local remote-tracking ref on success.
+/// Deletes a branch on a remote, always leased on `expected_tip`, the tip the caller's row
+/// showed ([`delete_remote_branch_at_tip`]); a missing or empty tip refuses. The push
+/// authenticates with the same one-shot provider-CLI credential entries `git_push` uses, so
+/// a stale ambient credential can't shadow the signed-in CLI's identity.
 #[tauri::command]
 pub async fn git_delete_remote_branch(
     state: State<'_, AppState>,
     repo_path: String,
     remote: String,
     name: String,
+    expected_tip: Option<String>,
 ) -> AppResult<()> {
-    git_delete_remote_branch_core(&state, repo_path, remote, name).await
+    delete_remote_branch_at_tip(&state, &repo_path, &remote, &name, expected_tip.as_deref()).await
 }
 
+/// The unleased `git push <remote> --delete`, for callers with no listed tip (the MCP tool);
+/// the branch menu deletes through [`delete_remote_branch_at_tip`].
 pub(crate) async fn git_delete_remote_branch_core(
     state: &AppState,
     repo_path: String,
     remote: String,
     name: String,
 ) -> AppResult<()> {
-    validate_ref_name(&remote)?;
-    validate_ref_name(&name)?;
+    refuse_remote_branch_delete(&repo_path, &remote, &name).await?;
+    drop_symbolic_tracking_ref(&repo_path, &remote, &name).await?;
+
+    let cred = crate::forge::credential_config_for_remote(&repo_path, &remote).await?;
+    let branch_ref = format!("refs/heads/{name}");
+    let out = crate::git::remote::run_git_mutating_with_creds(
+        state,
+        &repo_path,
+        &cred,
+        &["push", &remote, "--delete", "--", &branch_ref],
+        NETWORK_TIMEOUT,
+    )
+    .await;
+    remote_delete_answer(&repo_path, &remote, &name, out.map(|_| ())).await
+}
+
+/// The delete leased on `expected_tip`, after the plain delete's refusals. No tip, or an
+/// empty one, refuses before any git runs. The leased tip and the read that tells a gone
+/// branch from a moved one both come from the fetch repository while the push writes every
+/// push URL, so it also refuses unless exactly one push URL names the fetch repository
+/// ([`push_reaches_fetch_repository`]), and unless the fetch settings tie the row to `name`
+/// on `remote` ([`tracking_ref_is_branch_own`]), since the row's tip is what the lease
+/// names. A failed URL or settings read is returned as its own error. Every refusal and
+/// error comes before anything is dropped or pushed. A refused lease is told apart by a
+/// read after it: gone is done, still listed or unread refuses with nothing deleted on the
+/// remote. Any other failure answers as the plain delete's does.
+async fn delete_remote_branch_at_tip(
+    state: &AppState,
+    repo_path: &str,
+    remote: &str,
+    name: &str,
+    expected_tip: Option<&str>,
+) -> AppResult<()> {
+    let Some(expected_tip) = expected_tip.filter(|tip| !tip.is_empty()) else {
+        return Err(AppError::Command(format!(
+            "Couldn't read which commit {remote}/{name} is at, so it wasn't deleted. Fetch, then try again."
+        )));
+    };
+    full_object_id(expected_tip)?;
+    refuse_remote_branch_delete(repo_path, remote, name).await?;
+    // The remote `.` and a rev-expression name (`old~1`) pass the refusals above. Each is
+    // refused here with the error the leased delete gives it, before the URL read below.
+    if !crate::git::remote::is_named_remote(remote) {
+        return Err(AppError::InvalidArgument(format!(
+            "invalid remote: {remote}"
+        )));
+    }
+    validate_branch_name(name)?;
+    if !push_reaches_fetch_repository(repo_path, remote).await? {
+        return Err(AppError::Command(format!(
+            "{remote} pushes to a different address than it fetches from, so GitDesktop can't check {name} before deleting it. Nothing was deleted."
+        )));
+    }
+    if !tracking_ref_is_branch_own(repo_path, remote, name).await? {
+        return Err(AppError::Command(format!(
+            "GitDesktop can't confirm from this clone's fetch settings that {remote}/{name} came from {name} on {remote}, so it can't check {name} before deleting it. Nothing was deleted."
+        )));
+    }
+    match delete_remote_branch_leased(state, repo_path, remote, name, expected_tip).await {
+        RemoteDeleteLeased::Deleted | RemoteDeleteLeased::AlreadyGone => Ok(()),
+        RemoteDeleteLeased::Moved | RemoteDeleteLeased::Unread(_) => Err(AppError::Command(format!(
+            "{remote}/{name} isn't at the commit this delete was confirmed for, so it wasn't deleted. Fetch, then check it before you delete it."
+        ))),
+        RemoteDeleteLeased::Failed(error) => {
+            remote_delete_answer(repo_path, remote, name, Err(error)).await
+        }
+    }
+}
+
+/// The plain remote delete's refusals, before anything is dropped or pushed.
+async fn refuse_remote_branch_delete(repo_path: &str, remote: &str, name: &str) -> AppResult<()> {
+    validate_ref_name(remote)?;
+    validate_ref_name(name)?;
+    if name == "HEAD" {
+        return Err(AppError::InvalidArgument(REMOTE_HEAD_POINTER.into()));
+    }
+    crate::git::status::refuse_mirror_push(
+        repo_path,
+        crate::git::status::PushRemote::Named(remote),
+    )
+    .await?;
 
     // Best-effort guard: if the remote's symbolic HEAD resolves (only set on
     // clone, so absence is fine — skip then) to this branch, it's the remote's
@@ -1166,7 +2226,7 @@ pub(crate) async fn git_delete_remote_branch_core(
     // tag or local branch named `<remote>/<name>` turns the answer into
     // `remotes/<remote>/<name>` (measured, git 2.51.1).
     let head = run_git_raw(
-        Some(&repo_path),
+        Some(repo_path),
         &["symbolic-ref", &format!("refs/remotes/{remote}/HEAD")],
         DEFAULT_TIMEOUT,
     )
@@ -1182,35 +2242,1270 @@ pub(crate) async fn git_delete_remote_branch_core(
             "\"{name}\" is the default branch on {remote} and can't be deleted from here."
         )));
     }
+    Ok(())
+}
 
-    let cred = crate::forge::credential_config_for_remote(&repo_path, &remote).await?;
-    let branch_ref = format!("refs/heads/{name}");
+/// A remote delete push's answer.
+async fn remote_delete_answer(
+    repo_path: &str,
+    remote: &str,
+    name: &str,
+    out: AppResult<()>,
+) -> AppResult<()> {
+    match out {
+        Ok(()) => Ok(()),
+        // Already gone on the server, so done; a failed push prunes no tracking ref, so the
+        // row's own one is dropped here (`drop_own_tracking_ref`).
+        Err(AppError::Git { stderr, .. })
+            if stderr.to_lowercase().contains("remote ref does not exist") =>
+        {
+            drop_own_tracking_ref(repo_path, remote, name).await;
+            Ok(())
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Why a branch can't also be renamed on its remote: nothing was renamed, here or there.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(
+    tag = "code",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum RemoteRenameRefusal {
+    /// The branch has no live upstream `refs/heads/<old>` on the named remote.
+    NotTracking,
+    /// The branch is marked Keep local.
+    KeepLocal,
+    /// The branch's configured push remote (`branch.<old>.pushRemote`, else
+    /// `remote.pushDefault`) is another remote, which the setting would keep after the
+    /// rename; `push_remote` is the name as configured, a URL's userinfo replaced by `***`.
+    PushesElsewhere { push_remote: String },
+    /// `remote.<remote>.mirror` is set.
+    Mirror,
+    /// The remote pushes somewhere other than the repository it fetches from, or to several.
+    PushUrlDiffers,
+    /// The names differ only in letter case and this store's refs can alias.
+    CaseOnly,
+    /// The remote's fetch refspecs provably never fetch the new name.
+    NewNotFetched,
+    /// A positive fetch entry of the remote names the old branch by its full, `heads/` or
+    /// bare spelling. A fetch that uses these settings (the app's Fetch passes no refspec)
+    /// fails once the old name is deleted on the remote, unless that spelling also resolves
+    /// to another ref there.
+    OldFetchedByName,
+    /// The live read failed; `detail` is git's reason.
+    Unreachable { detail: String },
+    /// The remote's live HEAD is the branch.
+    RemoteDefault,
+    /// The remote has no `refs/heads/<old>`.
+    RemoteGone,
+    /// The remote's tip differs from the one the caller pinned.
+    Moved,
+    /// The remote already has `refs/heads/<new>`, at any commit.
+    NewExists,
+    /// The remote's tip is not contained in the local branch.
+    RemoteAhead,
+}
+
+/// The remote rename's verdict before anything changes.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(
+    tag = "status",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum RemoteRenameCheck {
+    /// `old_tip` is the remote's tip of the old name: the act's delete leases it.
+    Clear {
+        old_tip: String,
+    },
+    Refused {
+        refusal: RemoteRenameRefusal,
+    },
+}
+
+/// Why the old remote branch was left in place after the new name was pushed.
+#[derive(Debug, serde::Serialize)]
+#[serde(
+    tag = "reason",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum OldKeptCause {
+    /// The pushed branch does not contain the old remote tip; no delete was attempted.
+    NotInPush,
+    /// The pushed copy could not be compared with the old remote tip; no delete was attempted.
+    Unverified,
+    /// The lease refused and a read after it still lists the old branch.
+    Moved,
+    /// The remote refused the delete; its reason verbatim.
+    Rejected { detail: String },
+    /// A transport failure, a timeout, or a failed read after the delete: nothing reads
+    /// back, so the delete may have landed.
+    Failed { error: AppError },
+}
+
+/// What a remote rename did. Every status but `Refused` renamed the branch here; `warning`
+/// is the local rename's [`RenameBranchOutcome::warning`], plus, after a successful push
+/// whose upstream read does not show `<new>` tracking `<remote>/<new>`, at most one
+/// sentence: the lost-upstream one when `<new>`'s config does not name `<remote>` and
+/// `refs/heads/<new>`, or the fetch-settings one when it does and the read shows no
+/// tracking ref mapped. A failed config read, or a right config with an upstream read that
+/// failed or proved nothing, adds neither, so no sentence does not prove `<new>` reads as
+/// tracked here (a tracking ref deleted between the push and the read is one such case).
+/// Neither sentence rides `PushFailed`.
+#[derive(Debug, serde::Serialize)]
+#[serde(
+    tag = "status",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum RemoteRenameOutcome {
+    /// Nothing renamed, here or there.
+    Refused { refusal: RemoteRenameRefusal },
+    /// The old remote branch is untouched. After a push timeout, whether the new one exists
+    /// on the remote is unknown.
+    PushFailed {
+        warning: Option<String>,
+        error: AppError,
+    },
+    /// The new name is pushed; `warning` may carry either upstream sentence, and its
+    /// absence does not prove the new name is tracked here. The old remote branch was not
+    /// deleted, except after `Failed`, where it may have been.
+    OldKept {
+        warning: Option<String>,
+        cause: OldKeptCause,
+    },
+    /// The new name is pushed, and the old remote branch was deleted or already gone.
+    Renamed { warning: Option<String> },
+}
+
+/// The rename dialog's read of whether `old_name` can also be renamed on `remote`;
+/// `new_name` is the name being typed, `None` while there is none.
+#[tauri::command]
+pub async fn git_remote_rename_check(
+    state: State<'_, AppState>,
+    repo_path: String,
+    old_name: String,
+    new_name: Option<String>,
+    remote: String,
+) -> AppResult<RemoteRenameCheck> {
+    Box::pin(remote_rename_check(
+        &state,
+        &repo_path,
+        &old_name,
+        new_name.as_deref(),
+        &remote,
+        None,
+    ))
+    .await
+}
+
+/// Renames `old_name` here and on `remote`; `expected_old_tip` is the remote tip the
+/// dialog's check showed.
+#[tauri::command]
+pub async fn git_rename_branch_remote(
+    state: State<'_, AppState>,
+    repo_path: String,
+    old_name: String,
+    new_name: String,
+    remote: String,
+    expected_old_tip: Option<String>,
+) -> AppResult<RemoteRenameOutcome> {
+    Box::pin(git_rename_branch_remote_core(
+        &state,
+        repo_path,
+        old_name,
+        new_name,
+        remote,
+        expected_old_tip,
+    ))
+    .await
+}
+
+/// The act: renames `old_name` here, pushes `new_name` with `-u` under the push's
+/// create-only lease, proves the pushed branch contains the old remote tip, then deletes
+/// the old remote branch under a lease pinned to that tip. An MCP entry, when one is
+/// added, passes `None` for the pin. Every stop after the local rename is an outcome that
+/// says what is where.
+///
+/// - An `Err` means nothing was renamed, except one arm of the rename core: `branch -m`
+///   moved the ref and the config-lock repair failed, so the ref is renamed already.
+/// - The one loss window left: someone rewinds the remote `new_name` between the proof's
+///   live read and the leased delete, which then removes the old name while the new one
+///   no longer holds its tip. The commit survives here: the local branch held it at the check.
+/// - A `-u` that lost the config lock exits 0 with `new_name` still tracking the old
+///   upstream; the warning then says the upstream wasn't set.
+/// - A proof that could not compare (a failed read, no row, a tip not here) deletes nothing.
+/// - The push always carries the create-only lease, whatever the tracking ref says, so a
+///   `new_name` created on the remote since the check refuses it. A creation at the very
+///   commit being pushed still reads as pushed: git's up-to-date check runs first.
+/// - An upstream outside the remote's fetch refspec reads as not live, so the dialog
+///   offers no remote step and this answers `NotTracking`.
+pub(crate) async fn git_rename_branch_remote_core(
+    state: &AppState,
+    repo_path: String,
+    old_name: String,
+    new_name: String,
+    remote: String,
+    expected_old_tip: Option<String>,
+) -> AppResult<RemoteRenameOutcome> {
+    let repo = repo_path.as_str();
+    let checked = remote_rename_check(
+        state,
+        repo,
+        &old_name,
+        Some(&new_name),
+        &remote,
+        expected_old_tip.as_deref(),
+    )
+    .await?;
+    let old_tip = match checked {
+        RemoteRenameCheck::Clear { old_tip } => old_tip,
+        RemoteRenameCheck::Refused { refusal } => {
+            return Ok(RemoteRenameOutcome::Refused { refusal })
+        }
+    };
+    let warning =
+        git_rename_branch_core(state, repo_path.clone(), old_name.clone(), new_name.clone())
+            .await?
+            .warning;
+    // The check read `new_name` absent on the remote, so a tracking ref for it is stale.
+    drop_stale_tracking_ref(repo, &remote, &new_name).await;
+    #[cfg(test)]
+    remote_rename_phase(RemoteRenamePhase::BeforePush).await;
+    let pushed = crate::git::remote::git_push_creating_core(
+        state,
+        repo_path.clone(),
+        new_name.clone(),
+        remote.clone(),
+    )
+    .await;
+    if let Err(error) = pushed {
+        return Ok(RemoteRenameOutcome::PushFailed { warning, error });
+    }
+    #[cfg(test)]
+    remote_rename_phase(RemoteRenamePhase::AfterPush).await;
+    // The branch can move back (a reset, an undo, a rebase) between the check and the
+    // push's spawn, so what was pushed is proven, never assumed.
+    let (copy, seen) = pushed_branch_contains(repo, &remote, &new_name, &old_tip).await;
+    let warning = if seen == UpstreamSeen::Tracked {
+        warning
+    } else {
+        with_lost_upstream_warning(repo, &remote, &new_name, seen, warning).await
+    };
+    let cause = match copy {
+        PushedCopy::Contains => None,
+        PushedCopy::Missing => Some(OldKeptCause::NotInPush),
+        PushedCopy::Unknown => Some(OldKeptCause::Unverified),
+    };
+    if let Some(cause) = cause {
+        return Ok(RemoteRenameOutcome::OldKept { warning, cause });
+    }
+    #[cfg(test)]
+    remote_rename_phase(RemoteRenamePhase::BeforeDelete).await;
+    let cause = match delete_remote_branch_leased(state, repo, &remote, &old_name, &old_tip).await {
+        RemoteDeleteLeased::Deleted | RemoteDeleteLeased::AlreadyGone => {
+            return Ok(RemoteRenameOutcome::Renamed { warning })
+        }
+        RemoteDeleteLeased::Moved => OldKeptCause::Moved,
+        RemoteDeleteLeased::Failed(AppError::Git { stderr, .. })
+            if is_remote_rejection(&stderr) =>
+        {
+            OldKeptCause::Rejected {
+                detail: remote_rejection_detail(&stderr),
+            }
+        }
+        RemoteDeleteLeased::Unread(error) | RemoteDeleteLeased::Failed(error) => {
+            OldKeptCause::Failed { error }
+        }
+    };
+    Ok(RemoteRenameOutcome::OldKept { warning, cause })
+}
+
+/// One decision table for the dialog's check and the act; the first refusal answers.
+/// Everything before the one `ls-remote` is local, so each local refusal holds offline.
+/// An `Err` means a local read failed or an existing refusal fired (an agent-session
+/// name, a repository publish, a running update): nothing was decided or changed. A
+/// branch literally named `@` fails validation here.
+pub(crate) async fn remote_rename_check(
+    state: &AppState,
+    repo_path: &str,
+    old: &str,
+    new: Option<&str>,
+    remote: &str,
+    expected_old_tip: Option<&str>,
+) -> AppResult<RemoteRenameCheck> {
+    use RemoteRenameRefusal as Refusal;
+    let refused = |refusal: RemoteRenameRefusal| -> AppResult<RemoteRenameCheck> {
+        Ok(RemoteRenameCheck::Refused { refusal })
+    };
+    validate_ref_name(remote)?;
+    if !crate::git::remote::is_named_remote(remote) {
+        return Err(AppError::InvalidArgument(format!(
+            "invalid remote: {remote}"
+        )));
+    }
+    validate_branch_name(old)?;
+    if let Some(new) = new {
+        validate_branch_name(new)?;
+    }
+    let expected = expected_old_tip.map(full_object_id).transpose()?;
+    if let Some(new) = new {
+        refuse_session_rename(old, new)?;
+    }
+    refuse_while_publishing(repo_path, old).await?;
+    crate::git::update_marker::refuse_if_branch_updating(state, repo_path, old).await?;
+    let upstream = read_branch_upstream(repo_path, old).await?;
+    if !upstream
+        .as_ref()
+        .is_some_and(|up| up.live_branch() == Some(old) && up.remote == remote)
+    {
+        return refused(Refusal::NotTracking);
+    }
+    // The OLD name's mark: it moves with the rename, and the new name's section is a
+    // leftover the rename drops.
+    match crate::git::remote::refuse_publishing_branch(repo_path, old).await {
+        Err(AppError::BranchKeptLocal { .. }) => return refused(Refusal::KeepLocal),
+        other => other?,
+    }
+    // The setting moves with the rename, so the next plain push would publish the new name
+    // there beside a stale copy of the old one. An empty value gives git no push remote.
+    let config = crate::git::status::push_config_strict(repo_path).await?;
+    if let Some((_, push_remote)) = config.push_remote_setting(old) {
+        if !push_remote.is_empty() && push_remote != remote {
+            return refused(Refusal::PushesElsewhere {
+                push_remote: crate::git::remote::redact_url_userinfo(push_remote),
+            });
+        }
+    }
+    let target = crate::git::status::PushRemote::Named(remote);
+    match crate::git::status::refuse_mirror_push(repo_path, target).await {
+        Err(AppError::PushRemoteIsMirror { .. }) => return refused(Refusal::Mirror),
+        other => other?,
+    }
+    if !push_reaches_fetch_repository(repo_path, remote).await? {
+        return refused(Refusal::PushUrlDiffers);
+    }
+    if is_case_only_rename(old, new) && refs_can_alias_strict(repo_path).await? {
+        return refused(Refusal::CaseOnly);
+    }
+    // Both fetch-settings rules run only once a new name is given; `NewNotFetched` answers
+    // first, so the old-name rule refuses only the configurations it lets through.
+    if let Some(new) = new {
+        let listed = config.fetch_entries(remote);
+        if fetch_sources_never_map(&listed, &branch_full_ref(new)?, new) {
+            return refused(Refusal::NewNotFetched);
+        }
+        if fetch_entry_names_branch(&listed, &branch_full_ref(old)?, old) {
+            return refused(Refusal::OldFetchedByName);
+        }
+    }
+    let Some(local_tip) = exact_branch_tip(repo_path, old).await? else {
+        return Err(AppError::Git {
+            code: 1,
+            stderr: format!("error: branch '{old}' not found"),
+        });
+    };
+    let old_ref = branch_full_ref(old)?;
+    let new_ref = new.map(branch_full_ref).transpose()?;
+    let mut patterns = vec!["HEAD", old_ref.as_str()];
+    patterns.extend(new_ref.as_deref());
+    let cred = crate::forge::credential_config_for_remote(repo_path, remote).await?;
+    let stdout = match ls_remote_refs(repo_path, &cred, remote, true, &patterns).await {
+        Ok(stdout) => stdout,
+        Err(e) => {
+            return refused(Refusal::Unreachable {
+                detail: unreachable_detail(&e),
+            })
+        }
+    };
+    let read = parse_remote_rename_read(&stdout, &old_ref, new_ref.as_deref());
+    if let Some(refusal) = remote_side_refusal(&read, &old_ref, expected.as_deref()) {
+        return refused(refusal);
+    }
+    let Some(old_tip) = read.old_tip else {
+        return refused(Refusal::RemoteGone);
+    };
+    // Exit 1 is a commit this store lacks (the remote is ahead); any other failure, such as
+    // a corrupt object, is the read's `Err`.
+    let present = run_git_raw(
+        Some(repo_path),
+        &[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &format!("{old_tip}^{{commit}}"),
+        ],
+        DEFAULT_TIMEOUT,
+    )
+    .await?;
+    match present.code {
+        0 => {}
+        1 => return refused(Refusal::RemoteAhead),
+        _ => {
+            present.exit_verdict()?;
+        }
+    }
+    if !is_strict_ancestor(repo_path, &old_tip, &local_tip).await? {
+        return refused(Refusal::RemoteAhead);
+    }
+    Ok(RemoteRenameCheck::Clear { old_tip })
+}
+
+/// `merge-base --is-ancestor` over the commits as stored, for the remote rename's two
+/// destructive decisions: replace refs off and `GIT_GRAFT_FILE` at a path under a regular
+/// file, which cannot exist, so a local graft or replacement never proves a containment the
+/// remote lacks. A shallow boundary can only answer false, toward keeping. Exit 0 is true,
+/// 1 false, anything else the `Err`.
+async fn is_strict_ancestor(repo_path: &str, ancestor: &str, descendant: &str) -> AppResult<bool> {
+    let exe = std::env::current_exe()
+        .map_err(|e| AppError::Command(format!("couldn't resolve the app's path: {e}")))?;
+    let no_grafts = exe.join("no-grafts");
+    let out = crate::git::runner::run_git_raw_env(
+        Some(repo_path),
+        &["merge-base", "--is-ancestor", ancestor, descendant],
+        &[
+            ("GIT_NO_REPLACE_OBJECTS", "1"),
+            ("GIT_GRAFT_FILE", &no_grafts.to_string_lossy()),
+        ],
+        DEFAULT_TIMEOUT,
+    )
+    .await?;
+    match out.code {
+        0 => Ok(true),
+        1 => Ok(false),
+        _ => out.exit_verdict().map(|_| false),
+    }
+}
+
+/// Whether `new` differs from `old` only in letter case. The remote rename refuses such a
+/// rename wherever local refs can alias, since the remote's own folding can't be read, and
+/// [`rename_mode`] reads it to pick the local rename's flag.
+fn is_case_only_rename(old: &str, new: Option<&str>) -> bool {
+    new.is_some_and(|new| new != old && eq_ignoring_case(old, new))
+}
+
+/// Whether a push to `remote` writes the repository it fetches from: reads its fetch URL
+/// and every push URL with `git remote get-url`, and passes only exactly one push URL naming
+/// the fetch repository ([`same_push_repository`]). Addresses compare as git printed them,
+/// minus each output's one final newline: nothing is trimmed and an empty line is an
+/// address, since git prints edge whitespace and an embedded newline as part of the value.
+/// A failed read is the `Err`. The remote rename's check and the leased remote delete both
+/// call it.
+async fn push_reaches_fetch_repository(repo_path: &str, remote: &str) -> AppResult<bool> {
+    // Read uncached: the push URLs below are live, and a cached fetch URL could compare a
+    // `set-url` from the last few seconds against the one before it.
+    let fetch_out = run_git(
+        Some(repo_path),
+        &["remote", "get-url", remote],
+        DEFAULT_TIMEOUT,
+    )
+    .await?
+    .stdout_lossy();
+    let fetch_url = fetch_out.strip_suffix('\n').unwrap_or(&fetch_out);
+    // `--all`: a plain `get-url --push` prints only the first of several push URLs.
+    let listed = run_git(
+        Some(repo_path),
+        &["remote", "get-url", "--push", "--all", remote],
+        DEFAULT_TIMEOUT,
+    )
+    .await?
+    .stdout_lossy();
+    // Split on LF alone: git ends each line with LF and prints a CR the value itself holds,
+    // which `lines` would drop from the end of an address.
+    let push_urls: Vec<&str> = listed
+        .strip_suffix('\n')
+        .unwrap_or(&listed)
+        .split('\n')
+        .collect();
+    Ok(same_push_repository(fetch_url, &push_urls))
+}
+
+/// Whether a push to `push_urls` writes the repository `fetch_url` reads: exactly one push
+/// URL, textually the fetch URL or the same path by `forge::remote_path` and, within one
+/// transport family ([`url_transport`]), the same authority by `forge::remote_authority`
+/// (port included unless it is the scheme's default, case-insensitive) and the same ssh
+/// user, whose home a relative scp path starts from. Across families (ssh beside https) only
+/// the host must match, since each serves its own port. A side these fns can't parse refuses,
+/// and so does an address with edge whitespace that is not byte-equal to the other, because
+/// the identity parse trims it.
+fn same_push_repository(fetch_url: &str, push_urls: &[&str]) -> bool {
+    let [push_url] = push_urls else {
+        return false;
+    };
+    if *push_url == fetch_url {
+        return true;
+    }
+    if push_url.trim() != *push_url || fetch_url.trim() != fetch_url {
+        return false;
+    }
+    let identity = |url: &str| {
+        let authority = crate::forge::remote_authority(url)?;
+        // git connects to these ports when a URL names none.
+        let default_port = match url.split_once("://").map(|(s, _)| s.to_ascii_lowercase()) {
+            Some(scheme) if matches!(scheme.as_str(), "ssh" | "git+ssh" | "ssh+git") => ":22",
+            Some(scheme) if scheme == "https" => ":443",
+            Some(scheme) if scheme == "http" => ":80",
+            _ => "",
+        };
+        let authority = match authority.strip_suffix(default_port) {
+            Some(bare) if !default_port.is_empty() => bare.to_string(),
+            _ => authority,
+        };
+        Some((
+            url_transport(url),
+            authority,
+            crate::forge::remote_host(url)?,
+            crate::forge::remote_path(url)?,
+        ))
+    };
+    match (identity(fetch_url), identity(push_url)) {
+        (
+            Some((fetch_transport, fetch_authority, fetch_host, fetch_path)),
+            Some((push_transport, push_authority, push_host, push_path)),
+        ) => {
+            if fetch_path != push_path {
+                return false;
+            }
+            if fetch_transport.0 != push_transport.0 {
+                return fetch_host.eq_ignore_ascii_case(&push_host);
+            }
+            fetch_authority.eq_ignore_ascii_case(&push_authority)
+                && fetch_transport.1 == push_transport.1
+        }
+        _ => false,
+    }
+}
+
+/// A URL's transport family (`http` for http and https; `ssh` for ssh, git+ssh, ssh+git and
+/// scp form; otherwise its scheme) and, in the ssh family, the user name it logs in as.
+fn url_transport(url: &str) -> (String, Option<String>) {
+    let (scheme, authority) = match url.split_once("://") {
+        Some((scheme, rest)) => (scheme.to_ascii_lowercase(), rest.split('/').next()),
+        None => ("ssh".to_string(), url.split(':').next()),
+    };
+    let family = match scheme.as_str() {
+        "http" | "https" => "http",
+        "ssh" | "git+ssh" | "ssh+git" => "ssh",
+        other => other,
+    }
+    .to_string();
+    let user = (family == "ssh")
+        .then(|| authority?.rsplit_once('@'))
+        .flatten()
+        .map(|(userinfo, _)| userinfo.split(':').next().unwrap_or(userinfo).to_string());
+    (family, user)
+}
+
+/// What the check's `ls-remote --symref <remote> HEAD <old> [<new>]` listed.
+#[derive(Debug, PartialEq, Eq)]
+struct RemoteRenameRead {
+    default_ref: Option<String>,
+    old_tip: Option<String>,
+    new_exists: bool,
+}
+
+/// `ls-remote` patterns match a ref's TAIL (`refs/heads/x/refs/heads/old` is listed for
+/// `refs/heads/old`), so a row counts only when its name is exactly the full ref; a tip
+/// also needs a full object id.
+fn parse_remote_rename_read(
+    stdout: &str,
+    old_ref: &str,
+    new_ref: Option<&str>,
+) -> RemoteRenameRead {
+    RemoteRenameRead {
+        default_ref: parse_symref_head(stdout),
+        old_tip: listed_tip(stdout, old_ref),
+        new_exists: new_ref.is_some_and(|new_ref| listed_row(stdout, new_ref).is_some()),
+    }
+}
+
+/// The object field of the `ls-remote` row named exactly `full_ref`.
+fn listed_row<'a>(stdout: &'a str, full_ref: &str) -> Option<&'a str> {
+    stdout.lines().find_map(|line| {
+        let (oid, name) = line.split_once('\t')?;
+        (name == full_ref).then_some(oid)
+    })
+}
+
+/// [`listed_row`]'s object when it is a full object id, lowercased.
+fn listed_tip(stdout: &str, full_ref: &str) -> Option<String> {
+    listed_row(stdout, full_ref).and_then(|oid| full_object_id(oid).ok())
+}
+
+/// The remote side's refusal, in order: default, gone, moved from the pin, new name taken.
+/// An absent symref line is not the default (a detached or empty remote HEAD).
+fn remote_side_refusal(
+    read: &RemoteRenameRead,
+    old_ref: &str,
+    expected_old_tip: Option<&str>,
+) -> Option<RemoteRenameRefusal> {
+    if read.default_ref.as_deref() == Some(old_ref) {
+        return Some(RemoteRenameRefusal::RemoteDefault);
+    }
+    let Some(tip) = read.old_tip.as_deref() else {
+        return Some(RemoteRenameRefusal::RemoteGone);
+    };
+    if expected_old_tip.is_some_and(|expected| !expected.eq_ignore_ascii_case(tip)) {
+        return Some(RemoteRenameRefusal::Moved);
+    }
+    read.new_exists.then_some(RemoteRenameRefusal::NewExists)
+}
+
+/// The budget of a live `ls-remote` that a dialog or a gate waits on: room for a slow
+/// transport, short of [`NETWORK_TIMEOUT`], which would hold the rename check pending for
+/// ten minutes.
+const REMOTE_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// `ls-remote [--symref] <remote> <patterns>` with the remote's credentials, lock-free
+/// with one ambient retry (`run_git_with_creds_once`): stdout on exit 0, a non-zero exit
+/// as [`AppError::Git`] carrying git's text.
+async fn ls_remote_refs(
+    repo_path: &str,
+    cred: &[String],
+    remote: &str,
+    symref: bool,
+    patterns: &[&str],
+) -> AppResult<String> {
+    let mut argv = vec!["ls-remote"];
+    if symref {
+        argv.push("--symref");
+    }
+    argv.push(remote);
+    argv.extend_from_slice(patterns);
+    let out =
+        crate::git::remote::run_git_with_creds_once(repo_path, cred, &argv, REMOTE_READ_TIMEOUT)
+            .await?;
+    if out.code != 0 {
+        return Err(AppError::Git {
+            code: out.code,
+            stderr: out.full_failure_text(),
+        });
+    }
+    Ok(out.stdout_lossy())
+}
+
+/// `Unreachable`'s detail: git's first meaningful line, without a leading `fatal: ` or
+/// `error: `; a spawn failure or timeout reads as its own message.
+fn unreachable_detail(error: &AppError) -> String {
+    let AppError::Git { stderr, .. } = error else {
+        return error.to_string();
+    };
+    stderr
+        .lines()
+        .map(str::trim)
+        .find(|line| {
+            !line.is_empty() && !line.starts_with("warning:") && !line.starts_with("hint:")
+        })
+        .map(|line| {
+            let line = line.strip_prefix("fatal: ").unwrap_or(line);
+            line.strip_prefix("error: ").unwrap_or(line).to_string()
+        })
+        .unwrap_or_else(|| error.to_string())
+}
+
+/// Removes `refs/remotes/<remote>/<name>` at the value just read, best-effort: a failure is
+/// logged and the push goes ahead.
+async fn drop_stale_tracking_ref(repo_path: &str, remote: &str, name: &str) {
+    let tracking = format!("refs/remotes/{remote}/{name}");
+    let listed = run_git(
+        Some(repo_path),
+        &[
+            "for-each-ref",
+            "--format=%(refname)%00%(objectname)",
+            &tracking,
+        ],
+        DEFAULT_TIMEOUT,
+    )
+    .await;
+    let value = match &listed {
+        Ok(out) => exact_ref_field(&out.stdout_lossy(), &tracking).map(str::to_string),
+        Err(e) => {
+            eprintln!("gitdesktop: couldn't read {tracking} before the rename's push: {e}");
+            return;
+        }
+    };
+    let Some(value) = value.filter(|value| !value.is_empty()) else {
+        return;
+    };
+    let dropped = run_git_raw(
+        Some(repo_path),
+        &[
+            "update-ref",
+            "--no-deref",
+            "-d",
+            &format!("refs/remotes/{remote}/{name}"),
+            &value,
+        ],
+        DEFAULT_TIMEOUT,
+    )
+    .await;
+    if !dropped.as_ref().is_ok_and(|out| out.code == 0) {
+        eprintln!("gitdesktop: couldn't remove the stale {tracking} before the rename's push");
+    }
+}
+
+/// What the containment proof found. Only an `is_ancestor` that answered says contains or
+/// missing; every read that failed or proved nothing is unknown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PushedCopy {
+    Contains,
+    Missing,
+    Unknown,
+}
+
+/// What the upstream read of the pushed branch shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UpstreamSeen {
+    /// Its exact line reads a live upstream `<remote>/<new>`.
+    Tracked,
+    /// Its exact line has an empty `%(upstream)`: git maps no tracking ref for it.
+    Unmapped,
+    /// Anything else: a failed read, no exact line, a line whose mapped tracking ref is
+    /// gone, or a live upstream other than `<remote>/<new>`: on another remote, or on
+    /// `<remote>` under another branch name (the config still naming the old branch while
+    /// its tracking ref is still there).
+    Unconfirmed,
+}
+
+/// The upstream read's answer for `new` on `remote` as an [`UpstreamSeen`].
+fn upstream_seen(
+    read: &AppResult<Option<BranchUpstream>>,
+    remote: &str,
+    new: &str,
+) -> UpstreamSeen {
+    match read {
+        Ok(Some(up)) if up.live_branch() == Some(new) && up.remote == remote => {
+            UpstreamSeen::Tracked
+        }
+        Ok(Some(up)) if up.tracking_ref.is_empty() => UpstreamSeen::Unmapped,
+        _ => UpstreamSeen::Unconfirmed,
+    }
+}
+
+/// Whether the pushed `new` holds `old_tip`, proven against the remote's live tip (a
+/// tracking ref the push wrote can be held at an older value by a leftover lock), and what
+/// the upstream read of `new` shows, which steers only the warning.
+async fn pushed_branch_contains(
+    repo_path: &str,
+    remote: &str,
+    new: &str,
+    old_tip: &str,
+) -> (PushedCopy, UpstreamSeen) {
+    let seen = upstream_seen(&read_branch_upstream(repo_path, new).await, remote, new);
+    let Some(target) = live_pushed_tip(repo_path, remote, new).await else {
+        return (PushedCopy::Unknown, seen);
+    };
+    let copy = match is_strict_ancestor(repo_path, old_tip, &target).await {
+        Ok(true) => PushedCopy::Contains,
+        Ok(false) => PushedCopy::Missing,
+        Err(_) => PushedCopy::Unknown,
+    };
+    (copy, seen)
+}
+
+/// Each positive entry's source: one leading `+` stripped, `^` entries skipped, cut at
+/// the first `:`. An empty entry writes no tracking ref and is skipped.
+fn positive_fetch_sources(listed: &str) -> impl Iterator<Item = &str> {
+    listed
+        .lines()
+        .filter(|entry| !entry.is_empty())
+        .map(|entry| entry.strip_prefix('+').unwrap_or(entry))
+        .filter(|entry| !entry.starts_with('^'))
+        .map(|entry| entry.split_once(':').map_or(entry, |(source, _)| source))
+}
+
+/// Whether a positive entry's source is `branch_ref`, its `heads/` form or the bare
+/// `branch`, with any destination, an empty one or none. git resolves the two short
+/// spellings on the remote's ref list, so with no other ref of that spelling there each
+/// names the branch, and a fetch by these settings fails once the branch is gone (probed
+/// on git 2.51.1 for Windows and 2.47.3 on Linux). Sources compare as bytes, so a case
+/// variant or a glob never matches. When the remote also has another ref the spelling
+/// resolves to (a tag `<branch>` for the bare spelling, a tag `heads/<branch>` for the
+/// `heads/` one), that fetch keeps working after the branch is gone and this still
+/// answers yes: a false refusal, toward inaction.
+fn fetch_entry_names_branch(listed: &str, branch_ref: &str, branch: &str) -> bool {
+    let heads = branch_ref.strip_prefix("refs/");
+    positive_fetch_sources(listed)
+        .any(|source| source == branch_ref || Some(source) == heads || source == branch)
+}
+
+/// Whether the entries provably never fetch `new_ref`. A negative entry (its first
+/// character `^`) whose pattern excludes `new_ref` answers yes whatever else is listed.
+/// Otherwise, among full `refs/…` sources git maps `new_ref` only through a `*`, `new_ref`
+/// itself or the bare `new` (git can resolve `refs/x` to `refs/heads/refs/x`); with none of
+/// those, and no short source to resolve on the remote, no entry maps it. No positive
+/// entry and no excluding negative one, no verdict.
+fn fetch_sources_never_map(listed: &str, new_ref: &str, new: &str) -> bool {
+    if listed
+        .lines()
+        .filter_map(|entry| entry.strip_prefix('^'))
+        .any(|pattern| negative_pattern_excludes(pattern, new_ref))
+    {
+        return true;
+    }
+    let mut sources = positive_fetch_sources(listed).peekable();
+    sources.peek().is_some()
+        && sources.all(|source| {
+            source.starts_with("refs/")
+                && !source.contains('*')
+                && source != new_ref
+                && source != new
+        })
+}
+
+/// Whether a negative entry's pattern excludes `full_ref`, as git's fetch compares them:
+/// against the remote's full ref name. A pattern without `*` excludes only the identical
+/// name, byte for byte, so a short one (`heads/new`, `new`) never does. A pattern with a
+/// `*` excludes it when the text before the first `*` is a prefix, the rest a suffix, and
+/// the two fit in the name without overlapping; the `*` matches any run (empty, or across
+/// `/`), so one with nothing before it (`*new`, `*/new`) excludes a full ref name too
+/// (probed on git 2.51.1 for Windows and 2.47.3 on Linux).
+fn negative_pattern_excludes(pattern: &str, full_ref: &str) -> bool {
+    match pattern.split_once('*') {
+        None => pattern == full_ref,
+        Some((prefix, suffix)) => {
+            full_ref.len() >= prefix.len() + suffix.len()
+                && full_ref.starts_with(prefix)
+                && full_ref.ends_with(suffix)
+        }
+    }
+}
+
+/// What one fetch entry does to a tracking ref: names no write to it, writes it from the
+/// source it names, or is an entry git rejects.
+enum FetchEntryWrite {
+    Nothing,
+    From(String),
+    Rejected,
+}
+
+/// Reads one fetch entry against `tracking_ref`. Empty or negative (`^` first) writes
+/// nothing; one leading `+` is the force flag; the entry is cut at the first `:`, and no
+/// destination writes nothing. A `*` on one side only, or two on a side, is an entry git
+/// rejects. An exact destination is its full name when it starts `refs/`, takes `refs/` in
+/// front when it starts `remotes/`, and else writes no tracking ref. A pattern destination
+/// is matched against `tracking_ref` itself, never by its literal lead, and counts only when
+/// the name it expands to starts with the bytes `refs/`, as git tests the expanded name.
+/// Destinations compare by bytes, or ignoring case when `refs_alias`.
+fn fetch_entry_write(entry: &str, tracking_ref: &str, refs_alias: bool) -> FetchEntryWrite {
+    if entry.is_empty() || entry.starts_with('^') {
+        return FetchEntryWrite::Nothing;
+    }
+    let entry = entry.strip_prefix('+').unwrap_or(entry);
+    let Some((source, dest)) = entry.split_once(':') else {
+        return FetchEntryWrite::Nothing;
+    };
+    if dest.is_empty() {
+        return FetchEntryWrite::Nothing;
+    }
+    match (source.split_once('*'), dest.split_once('*')) {
+        (None, None) => {
+            let full = if dest.starts_with("refs/") {
+                dest.to_string()
+            } else if dest.starts_with("remotes/") {
+                format!("refs/{dest}")
+            } else {
+                return FetchEntryWrite::Nothing;
+            };
+            let writes = if refs_alias {
+                eq_ignoring_case(&full, tracking_ref)
+            } else {
+                full == tracking_ref
+            };
+            if writes {
+                FetchEntryWrite::From(source.to_string())
+            } else {
+                FetchEntryWrite::Nothing
+            }
+        }
+        (Some((src_pre, src_suf)), Some((dst_pre, dst_suf)))
+            if !src_suf.contains('*') && !dst_suf.contains('*') =>
+        {
+            match pattern_run(tracking_ref, dst_pre, dst_suf, refs_alias) {
+                Some(run) if format!("{dst_pre}{run}{dst_suf}").starts_with("refs/") => {
+                    FetchEntryWrite::From(format!("{src_pre}{run}{src_suf}"))
+                }
+                _ => FetchEntryWrite::Nothing,
+            }
+        }
+        _ => FetchEntryWrite::Rejected,
+    }
+}
+
+/// The run of `name` a pattern's `*` takes: `name` split into `prefix`, the run (possibly
+/// empty) and `suffix`, the two not overlapping. Under `fold` each part is matched by
+/// [`eq_ignoring_case`] at a char boundary; lowercasing never shortens a char, so at most
+/// one boundary matches each part. None when `name` does not split that way.
+fn pattern_run<'a>(name: &'a str, prefix: &str, suffix: &str, fold: bool) -> Option<&'a str> {
+    if !fold {
+        return name.strip_prefix(prefix)?.strip_suffix(suffix);
+    }
+    let boundaries = || name.char_indices().map(|(i, _)| i).chain([name.len()]);
+    let start = boundaries().find(|&i| eq_ignoring_case(&name[..i], prefix))?;
+    let end = boundaries()
+        .filter(|&j| j >= start)
+        .find(|&j| eq_ignoring_case(&name[j..], suffix))?;
+    Some(&name[start..end])
+}
+
+/// Whether the fetch entries tie `tracking_ref` to `branch_ref` and to nothing else they
+/// name: `own` (this remote's entries) names `branch_ref` as the source of every entry that
+/// writes the row, at least one does, and no entry of `others` (every other remote's)
+/// writes it, whatever its source. An entry with a destination whose `*` layout git rejects
+/// (a `*` on one side only, or two on a side), in either listing, answers no. Each listing
+/// holds one entry per line, read by [`fetch_entry_write`]; sources compare by bytes, as a
+/// server's names are case-sensitive. A negative entry adds no source, so it never changes
+/// the answer: a row one has since excluded still reads as its branch's. Out of sight: a
+/// ref written by hand, by a command-line refspec or under earlier settings, and fetch
+/// settings this checkout's config listing does not show (another worktree's
+/// `config.worktree`, a conditional include that holds elsewhere). Under the standard
+/// entry, two server branches differing only in case share one row on a store whose names
+/// alias, and the row still reads as its branch's; the leased tip guards that delete. No is
+/// the answer toward inaction.
+fn tracking_ref_only_from_branch(
+    own: &str,
+    others: &str,
+    tracking_ref: &str,
+    branch_ref: &str,
+    refs_alias: bool,
+) -> bool {
+    let mut sourced = false;
+    for entry in own.split('\n') {
+        match fetch_entry_write(entry, tracking_ref, refs_alias) {
+            FetchEntryWrite::Nothing => {}
+            FetchEntryWrite::From(source) if source == branch_ref => sourced = true,
+            FetchEntryWrite::From(_) | FetchEntryWrite::Rejected => return false,
+        }
+    }
+    sourced
+        && others.split('\n').all(|entry| {
+            matches!(
+                fetch_entry_write(entry, tracking_ref, refs_alias),
+                FetchEntryWrite::Nothing
+            )
+        })
+}
+
+/// Whether this clone's fetch settings tie `refs/remotes/<remote>/<name>` to `name` on
+/// `remote` ([`tracking_ref_only_from_branch`]), with refs compared ignoring case where the
+/// store's names alias. While the common dir's legacy `remotes` folder holds any entry the
+/// answer is no: git reads each file there as a remote's fetch settings, which the config
+/// listing never shows. Every failed read is the `Err`.
+async fn tracking_ref_is_branch_own(repo_path: &str, remote: &str, name: &str) -> AppResult<bool> {
+    let config = crate::git::status::push_config_strict(repo_path).await?;
+    let common = crate::git::worktree::git_common_dir(repo_path).await?;
+    let common = std::path::Path::new(&common);
+    let refs_alias = refs_can_alias_at(common)?;
+    if legacy_remotes_listed(common)? {
+        return Ok(false);
+    }
+    let branch_ref = branch_full_ref(name)?;
+    Ok(tracking_ref_only_from_branch(
+        &config.fetch_entries(remote),
+        &config.other_fetch_entries(remote),
+        &format!("refs/remotes/{remote}/{name}"),
+        &branch_ref,
+        refs_alias,
+    ))
+}
+
+/// Whether `<common>/remotes` holds any entry. Only a folder that is not there reads as
+/// none; any other failure to read it, or an entry of it, is the `Err`.
+fn legacy_remotes_listed(common: &std::path::Path) -> std::io::Result<bool> {
+    match std::fs::read_dir(common.join("remotes")) {
+        Ok(mut entries) => Ok(entries.next().transpose()?.is_some()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// Best-effort drop of the row `refs/remotes/<remote>/<name>` after its branch is already
+/// gone on the server, only when [`tracking_ref_is_branch_own`] answers yes: a row the
+/// settings tie elsewhere is another branch's, and a failed read touches no ref.
+async fn drop_own_tracking_ref(repo_path: &str, remote: &str, name: &str) {
+    if !matches!(
+        tracking_ref_is_branch_own(repo_path, remote, name).await,
+        Ok(true)
+    ) {
+        return;
+    }
+    let _ = run_git_raw(
+        Some(repo_path),
+        &[
+            "update-ref",
+            "--no-deref",
+            "-d",
+            &format!("refs/remotes/{remote}/{name}"),
+        ],
+        DEFAULT_TIMEOUT,
+    )
+    .await;
+}
+
+/// `warning` plus at most one sentence about `new`'s upstream, decided by
+/// [`upstream_warning`] from `seen` and a single read of `new`'s config. Whether the
+/// upstream is set is read from the config, never the atoms: under a fetch refspec that
+/// does not cover `new` (a narrow wildcard, an entry with no destination, or a source git
+/// resolves by name such as a short one, all of which the check lets through) they read
+/// untracked while the config is right. The fetch-settings sentence also needs `seen` to
+/// be `Unmapped`, and a `Tracked` read adds neither sentence.
+async fn with_lost_upstream_warning(
+    repo_path: &str,
+    remote: &str,
+    new: &str,
+    seen: UpstreamSeen,
+    warning: Option<String>,
+) -> Option<String> {
+    let names = upstream_config_names(repo_path, remote, new).await;
+    upstream_warning(seen, names, remote, new, warning)
+}
+
+/// The sentence a successful push adds to `warning`, from the upstream read (`seen`) and
+/// whether `new`'s config names `<remote>` and `refs/heads/<new>` (`names`). By pair:
+/// `Tracked` adds nothing, whatever the config says; a config that does not name them
+/// (`Some(false)`) gives the lost-upstream sentence for `Unmapped` and for `Unconfirmed`;
+/// a right config (`Some(true)`) gives the fetch-settings sentence for `Unmapped` only and
+/// adds nothing for `Unconfirmed`; a failed config read (`None`) adds nothing. The two
+/// sentences need opposite config answers, so they never pair.
+fn upstream_warning(
+    seen: UpstreamSeen,
+    names: Option<bool>,
+    remote: &str,
+    new: &str,
+    warning: Option<String>,
+) -> Option<String> {
+    let sentence = match (seen, names) {
+        (UpstreamSeen::Tracked, _) => return warning,
+        (_, Some(false)) => format!("Couldn't set {new}'s upstream to {remote}/{new}."),
+        (UpstreamSeen::Unmapped, Some(true)) => format!(
+            "{new} shows no upstream here because this clone's fetch settings don't include it on {remote}."
+        ),
+        _ => return warning,
+    };
+    Some(match warning {
+        Some(warning) => format!("{warning} {sentence}"),
+        None => sentence,
+    })
+}
+
+/// Whether `branch.<new>.remote` and `branch.<new>.merge` are `remote` and the full ref
+/// of `new`; an unset key is false, a failed read `None`.
+async fn upstream_config_names(repo_path: &str, remote: &str, new: &str) -> Option<bool> {
+    let merge = branch_full_ref(new).ok()?;
+    let mut named = true;
+    for (key, want) in [
+        (format!("branch.{new}.remote"), remote),
+        (format!("branch.{new}.merge"), merge.as_str()),
+    ] {
+        let out = run_git_raw(Some(repo_path), &["config", "--get", &key], DEFAULT_TIMEOUT)
+            .await
+            .ok()?;
+        match out.code {
+            0 => named &= out.stdout_lossy().trim_end_matches(['\r', '\n']) == want,
+            1 => named = false,
+            _ => return None,
+        }
+    }
+    Some(named)
+}
+
+/// The remote's tip of `name` when a live read lists it exactly and its commit is in the
+/// local store; `None` otherwise.
+async fn live_pushed_tip(repo_path: &str, remote: &str, name: &str) -> Option<String> {
+    let full_ref = branch_full_ref(name).ok()?;
+    let cred = crate::forge::credential_config_for_remote(repo_path, remote)
+        .await
+        .ok()?;
+    let stdout = ls_remote_refs(repo_path, &cred, remote, false, &[&full_ref])
+        .await
+        .ok()?;
+    let tip = listed_tip(&stdout, &full_ref)?;
+    let present = run_git_raw(
+        Some(repo_path),
+        &["cat-file", "-e", &format!("{tip}^{{commit}}")],
+        DEFAULT_TIMEOUT,
+    )
+    .await
+    .ok()?;
+    (present.code == 0).then_some(tip)
+}
+
+/// What a leased remote delete did.
+enum RemoteDeleteLeased {
+    Deleted,
+    AlreadyGone,
+    /// The lease refused and a read after it still lists the branch.
+    Moved,
+    /// The lease refused and the read after it failed.
+    Unread(AppError),
+    /// A check, the symbolic tracking-ref drop, the credential read or the push failed; the
+    /// error as returned.
+    Failed(AppError),
+}
+
+/// Deletes `name` on `remote` only while it points at `expected_tip`, under the network
+/// lock. A refused lease is told apart by a read after it: gone is already done (the row's
+/// own tracking ref dropped, [`drop_own_tracking_ref`]), still listed is moved. No
+/// `--porcelain`: with it git reports the rejection on stdout.
+async fn delete_remote_branch_leased(
+    state: &AppState,
+    repo_path: &str,
+    remote: &str,
+    name: &str,
+    expected_tip: &str,
+) -> RemoteDeleteLeased {
+    let failed = RemoteDeleteLeased::Failed;
+    let checked = validate_ref_name(remote)
+        .and_then(|()| {
+            crate::git::remote::is_named_remote(remote)
+                .then_some(())
+                .ok_or_else(|| AppError::InvalidArgument(format!("invalid remote: {remote}")))
+        })
+        .and_then(|()| match name {
+            "HEAD" => Err(AppError::InvalidArgument(REMOTE_HEAD_POINTER.into())),
+            _ => Ok(()),
+        })
+        .and_then(|()| Ok((branch_full_ref(name)?, full_object_id(expected_tip)?)));
+    let (full_ref, tip) = match checked {
+        Ok(checked) => checked,
+        Err(e) => return failed(e),
+    };
+    let cred = match crate::forge::credential_config_for_remote(repo_path, remote).await {
+        Ok(cred) => cred,
+        Err(e) => return failed(e),
+    };
+    if let Err(e) = drop_symbolic_tracking_ref(repo_path, remote, name).await {
+        return failed(e);
+    }
+    let lease = format!("--force-with-lease={full_ref}:{tip}");
+    let delete = format!(":{full_ref}");
+    // `--no-follow-tags`: under `push.followTags` a tag the remote refuses would fail a
+    // delete that landed.
     let out = crate::git::remote::run_git_mutating_with_creds(
         state,
-        &repo_path,
+        repo_path,
         &cred,
-        &["push", &remote, "--delete", "--", &branch_ref],
+        &["push", "--no-follow-tags", &lease, remote, &delete],
         NETWORK_TIMEOUT,
     )
     .await;
     match out {
-        Ok(_) => Ok(()),
-        // Idempotent: the server ref is already gone. Unlike the success path, a
-        // failed delete-push doesn't prune the local remote-tracking ref, so the
-        // switcher row would survive until the next pruning fetch — best-effort
-        // delete it now (it may already be absent).
+        Ok(_) => RemoteDeleteLeased::Deleted,
+        // A lease also refuses a ref that is already gone; only a read tells the two apart.
         Err(AppError::Git { stderr, .. })
-            if stderr.to_lowercase().contains("remote ref does not exist") =>
+            if crate::git::remote::is_stale_lease_rejection(&stderr) =>
         {
-            let _ = run_git_raw(
-                Some(&repo_path),
-                &["update-ref", "-d", &format!("refs/remotes/{remote}/{name}")],
-                DEFAULT_TIMEOUT,
-            )
-            .await;
-            Ok(())
+            match ls_remote_refs(repo_path, &cred, remote, false, &[&full_ref]).await {
+                Ok(stdout) if listed_row(&stdout, &full_ref).is_some() => RemoteDeleteLeased::Moved,
+                Ok(_) => {
+                    drop_own_tracking_ref(repo_path, remote, name).await;
+                    RemoteDeleteLeased::AlreadyGone
+                }
+                Err(error) => RemoteDeleteLeased::Unread(error),
+            }
         }
-        Err(e) => Err(e),
+        Err(error) => failed(error),
+    }
+}
+
+/// The refusal of a remote delete of `HEAD`: its tracking ref is the clone-made
+/// `refs/remotes/<remote>/HEAD`, which the symbolic drop below would remove.
+const REMOTE_HEAD_POINTER: &str = "HEAD is the remote's default-branch pointer, not a branch";
+
+/// Removes `refs/remotes/<remote>/<name>` when it is a symbolic ref, before a push deletes
+/// `name` there: git's own tracking update follows a symbolic ref and deletes the branch it
+/// names. A failed read pushes as before; a failed removal is the `Err`, nothing pushed.
+async fn drop_symbolic_tracking_ref(repo_path: &str, remote: &str, name: &str) -> AppResult<()> {
+    let tracking = format!("refs/remotes/{remote}/{name}");
+    let read = run_git_raw(
+        Some(repo_path),
+        &["symbolic-ref", "-q", &tracking],
+        DEFAULT_TIMEOUT,
+    )
+    .await;
+    if !read.is_ok_and(|out| out.code == 0) {
+        return Ok(());
+    }
+    run_git_raw(
+        Some(repo_path),
+        &[
+            "update-ref",
+            "--no-deref",
+            "-d",
+            &format!("refs/remotes/{remote}/{name}"),
+        ],
+        DEFAULT_TIMEOUT,
+    )
+    .await?
+    .exit_verdict()
+    .map(|_| ())
+}
+
+/// Whether git reports a `! [remote rejected]` ref status line; the words anywhere else (a
+/// path in a fatal line) are no rejection.
+fn is_remote_rejection(stderr: &str) -> bool {
+    stderr.lines().any(|line| {
+        crate::git::remote::rejection_status_line(line).starts_with("! [remote rejected]")
+    })
+}
+
+/// The remote's reason for refusing a push: every `remote:` line with the prefix and
+/// surrounding whitespace removed, empty ones dropped (GitHub pads its `GH006` text with
+/// blank ones), joined by newlines; with none, the text inside the last parentheses of the
+/// `[remote rejected]` line.
+fn remote_rejection_detail(stderr: &str) -> String {
+    let lines: Vec<&str> = stderr
+        .lines()
+        .filter_map(|line| line.trim_start().strip_prefix("remote:"))
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    if !lines.is_empty() {
+        return lines.join("\n");
+    }
+    stderr
+        .lines()
+        .rfind(|line| line.contains("[remote rejected]"))
+        .and_then(|line| {
+            let open = line.rfind('(')?;
+            let close = open + line[open..].find(')')?;
+            Some(line[open + 1..close].to_string())
+        })
+        .unwrap_or_default()
+}
+
+/// Where a remote rename can be held from a test: between the check and the push, between
+/// the push and the proof, and between the proof and the delete.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RemoteRenamePhase {
+    BeforePush,
+    AfterPush,
+    BeforeDelete,
+}
+
+#[cfg(test)]
+type RemoteRenamePhaseHook = std::sync::Arc<
+    dyn Fn(RemoteRenamePhase) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
+        + Send
+        + Sync,
+>;
+
+#[cfg(test)]
+tokio::task_local! {
+    /// Awaited at each [`RemoteRenamePhase`] of the remote rename it is scoped to. Separate
+    /// from [`RENAME_PHASE_HOOK`]: a hook that runs a rename would re-enter that one.
+    static REMOTE_RENAME_PHASE_HOOK: RemoteRenamePhaseHook;
+}
+
+#[cfg(test)]
+async fn remote_rename_phase(phase: RemoteRenamePhase) {
+    if let Ok(wait) = REMOTE_RENAME_PHASE_HOOK.try_with(|hook| hook(phase)) {
+        wait.await;
     }
 }
 
@@ -1288,16 +3583,27 @@ pub(crate) async fn git_checkout_branch_core(
         args.push("--no-guess");
     }
     args.push(&name);
-    run_git_mutating(state, &repo_path, &args, DEFAULT_TIMEOUT).await?;
+    // The switch's HEAD write lands inside the config-write mutex, so it cannot fall
+    // inside a branch delete's guarded window; its working-tree hold comes first.
+    let repo = repo_path.as_str();
+    let domain = state.working_tree_lock(repo).await;
+    let _guard = acquire_repo_lock(&domain, LOCK_WAIT_TIMEOUT, holder_label("switch")).await?;
+    with_config_write_lock(repo, |_held| async move {
+        run_git_raw_index_retry(repo, &args, DEFAULT_TIMEOUT).await
+    })
+    .await?
+    .exit_verdict()?;
     Ok(())
 }
 
 /// Check out a remote-only branch as a new local tracking branch of a SPECIFIC
-/// remote. We pass `--track refs/remotes/<remote>/<name>` explicitly rather than plain
-/// `switch <name>` because when the same branch name exists on 2+ remotes git's
-/// DWIM refuses ("matched multiple remote tracking branches"), and even in the
+/// remote. We pass `--track -c <name> refs/remotes/<remote>/<name>` explicitly rather
+/// than plain `switch <name>` because when the same branch name exists on 2+ remotes
+/// git's DWIM refuses ("matched multiple remote tracking branches"), and even in the
 /// single-remote case the switcher row promised the user this exact remote — so
-/// we honor it by construction instead of trusting git's guess.
+/// we honor it by construction instead of trusting git's guess. The local name is
+/// explicit because `--track` alone strips only the start's first component after
+/// `refs/remotes/`, so a remote named `team/fork` would mint `fork/<name>`.
 #[tauri::command]
 pub async fn git_checkout_remote_branch(
     state: State<'_, AppState>,
@@ -1315,7 +3621,7 @@ pub(crate) async fn git_checkout_remote_branch_core(
     name: String,
 ) -> AppResult<()> {
     validate_ref_name(&remote)?;
-    validate_ref_name(&name)?;
+    validate_branch_name(&name)?;
     refuse_session_branch_name(&name)?;
     // A live update means a LOCAL `name` already exists and is held, so this switch
     // collides on it rather than creating anything.
@@ -1324,11 +3630,12 @@ pub(crate) async fn git_checkout_remote_branch_core(
     // ambiguous, and git refuses to start from it.
     let start = format!("refs/remotes/{remote}/{name}");
     let (repo, local, start_s) = (repo_path.as_str(), name.as_str(), start.as_str());
-    run_git_mutating_config_write(
+    let out = run_minting_write(
         state,
         repo,
-        &["switch", "--track", start_s],
-        DEFAULT_TIMEOUT,
+        &["switch", "--track", "-c", local, start_s],
+        local,
+        None,
         |out, held| async move {
             let by = TrackedBy::ExplicitTrack;
             let finished = finish_tracking_setup(&held, repo, out, local, start_s, by, true).await;
@@ -1336,6 +3643,7 @@ pub(crate) async fn git_checkout_remote_branch_core(
         },
     )
     .await?;
+    full_failure_verdict(out)?;
     Ok(())
 }
 
@@ -1396,7 +3704,7 @@ pub(crate) async fn git_create_branch_core(
     start_point: Option<String>,
     no_track: bool,
 ) -> AppResult<()> {
-    validate_ref_name(&name)?;
+    validate_branch_name(&name)?;
     refuse_session_branch_name(&name)?;
     if let Some(start) = &start_point {
         // start_point may be a branch name or a commit hash — validate as a ref
@@ -1405,20 +3713,26 @@ pub(crate) async fn git_create_branch_core(
     }
     let args = build_create_branch_args(&name, checkout, start_point.as_deref(), no_track);
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let (repo, local) = (repo_path.as_str(), name.as_str());
     // Any create but `--no-track` can set tracking up, the one leg that writes the
     // config: with no start point git starts from HEAD, where `always` tracks that
     // local branch and `inherit` copies its upstream (measured, git 2.51.1).
     if no_track {
-        run_git_mutating(state, &repo_path, &arg_refs, DEFAULT_TIMEOUT).await?;
+        // Writes no config, so a lost config lock has nothing to repair.
+        run_minting_write(state, repo, &arg_refs, local, None, |out, _| async move {
+            Ok(out)
+        })
+        .await?
+        .exit_verdict()?;
         return Ok(());
     }
     let start = start_point.as_deref().unwrap_or("HEAD");
-    let (repo, local) = (repo_path.as_str(), name.as_str());
-    run_git_mutating_config_write(
+    let out = run_minting_write(
         state,
         repo,
         &arg_refs,
-        DEFAULT_TIMEOUT,
+        local,
+        None,
         |out, held| async move {
             let by = TrackedBy::AutoSetupMerge;
             let finished =
@@ -1427,7 +3741,97 @@ pub(crate) async fn git_create_branch_core(
         },
     )
     .await?;
+    full_failure_verdict(out)?;
     Ok(())
+}
+
+/// A write that mints the branch `name` (`replaces` is the branch a rename moves off):
+/// the working-tree domain, then the config-write mutex, each taken ONCE and both held
+/// through git, with [`refuse_new_name_twin`] inside the mutex, so a twin another creator
+/// in any checkout mints during the wait is still seen. A lost config lock hands the raw
+/// output and the held mutex to `repair`, as [`run_git_mutating_config_write`] does; the
+/// raw output comes back for the caller's verdict.
+///
+/// Before git runs, a name with no ref loses its leftover `branch.<name>` keys in the
+/// local config file under any header spelling, so a minted branch carries only its own
+/// settings from that file; keys set through an `[include]`d file are neither read nor
+/// removed, and the minted branch takes them up. Every key goes for a rename or a create
+/// whose name is not marked Keep local, every key but a true Keep local mark for a create
+/// of a marked name (Restore marks the name before it creates the branch and keeps the
+/// mark when that create fails). A drop that fails stops the mint. It, or a mint that does
+/// not land, puts back the records the drop removed while the name still has no ref, as
+/// [`restore_dropped_branch_settings`] decides from the local config file's listing alone,
+/// so a key set again in another scope or through an `[include]` does not stop a put-back
+/// ([`drop_leftover_branch_settings`] names the limits).
+///
+/// [`run_git_mutating_config_write`]: crate::git::runner::run_git_mutating_config_write
+async fn run_minting_write<F, Fut>(
+    state: &AppState,
+    repo_path: &str,
+    args: &[&str],
+    name: &str,
+    replaces: Option<&str>,
+    repair: F,
+) -> AppResult<GitOutput>
+where
+    F: FnOnce(GitOutput, ConfigWriteHeld) -> Fut,
+    Fut: std::future::Future<Output = AppResult<GitOutput>>,
+{
+    let domain = state.working_tree_lock(repo_path).await;
+    let label = holder_label(subcommand_of(args));
+    let _guard = acquire_repo_lock(&domain, LOCK_WAIT_TIMEOUT, label).await?;
+    with_config_write_lock(repo_path, |held| async move {
+        if let Some(old) = replaces {
+            // Both waits above reopen the window of the rename's pre-wait publish check.
+            refuse_while_publishing(repo_path, old).await?;
+        }
+        refuse_new_name_twin(repo_path, name, replaces).await?;
+        let mut argv = args.to_vec();
+        // A rename's `-M` was read before the hold: an exact `name` minted since then
+        // takes `-m`, so git refuses instead of replacing it.
+        if replaces.is_some() {
+            if let Some(flag) = argv.iter_mut().find(|arg| **arg == "-M") {
+                if exact_branch_tip(repo_path, name).await?.is_some() {
+                    *flag = "-m";
+                }
+            }
+        }
+        let dropped =
+            drop_leftover_branch_settings(&held, repo_path, name, replaces.is_some()).await?;
+        #[cfg(test)]
+        run_test_hook(&MINT_CLEANUP_HOOK).await;
+        let out = run_git_raw_index_retry(repo_path, &argv, DEFAULT_TIMEOUT).await;
+        // A refusal or a run that never finished (spawn error, timeout) restores; the
+        // run's own result stays the answer.
+        let landed = out.as_ref().is_ok_and(|out| out.code == 0);
+        if !landed && !dropped.is_empty() {
+            // The drop answers a key's records only after that key's unset answered, so its
+            // answer stands in for those keys' records before the drop, except that a value
+            // listed again in the marked arm is left out of it and then reads as another
+            // writer's.
+            restore_dropped_branch_settings(&held, repo_path, name, &dropped, &dropped).await;
+        }
+        let out = out?;
+        if is_config_lock_contention(&out.stderr) {
+            return repair(out, held).await;
+        }
+        Ok(out)
+    })
+    .await
+}
+
+/// [`run_git_mutating_config_write`]'s verdict: a non-zero exit is [`AppError::Git`]
+/// with [`GitOutput::full_failure_text`].
+///
+/// [`run_git_mutating_config_write`]: crate::git::runner::run_git_mutating_config_write
+fn full_failure_verdict(out: GitOutput) -> AppResult<GitOutput> {
+    if out.code != 0 {
+        return Err(AppError::Git {
+            code: out.code,
+            stderr: out.full_failure_text(),
+        });
+    }
+    Ok(out)
 }
 
 #[derive(serde::Deserialize)]
@@ -1500,17 +3904,100 @@ pub async fn git_branch_merge_states(
     Ok(result)
 }
 
-/// Ahead/behind counts for every local branch measured against `base` (the
-/// default branch), driving the at-a-glance counts in the branch menu.
-/// Read-only; the base itself reports 0/0.
+// %(ahead-behind:<base>) prints ahead first; the rev-list loop below prints behind
+// first, so the atom's counts must keep their own order.
+fn parse_ahead_behind(base: &str, stdout: &str) -> Option<Vec<BranchDivergence>> {
+    let mut rows = Vec::new();
+    for line in stdout.lines().filter(|line| !line.is_empty()) {
+        let mut tokens = line.rsplitn(3, ' ');
+        let behind = tokens.next()?.parse::<u32>().ok()?;
+        let ahead = tokens.next()?.parse::<u32>().ok()?;
+        let name = tokens.next()?.strip_prefix("refs/heads/")?;
+        if name.is_empty() || name.contains(' ') {
+            return None;
+        }
+        rows.push(BranchDivergence {
+            name: name.to_string(),
+            ahead: if name == base { 0 } else { ahead },
+            behind: if name == base { 0 } else { behind },
+        });
+    }
+    Some(rows)
+}
+
+fn parse_git_version(stdout: &str) -> Option<(u32, u32)> {
+    let mut parts = stdout.trim().strip_prefix("git version ")?.split('.');
+    Some((parts.next()?.parse().ok()?, parts.next()?.parse().ok()?))
+}
+
+async fn ahead_behind_supported() -> bool {
+    static SUPPORTED: tokio::sync::OnceCell<bool> = tokio::sync::OnceCell::const_new();
+    match SUPPORTED
+        .get_or_try_init(|| async {
+            let out = run_git_raw(None, &["version"], DEFAULT_TIMEOUT).await?;
+            Ok::<bool, AppError>(
+                out.code == 0
+                    && parse_git_version(&out.stdout_lossy()).is_some_and(|v| v >= (2, 41)),
+            )
+        })
+        .await
+    {
+        Ok(supported) => *supported,
+        Err(_) => false,
+    }
+}
+
+async fn divergence_single_spawn(
+    repo_path: &str,
+    base: &str,
+    base_rev: &str,
+) -> AppResult<Option<Vec<BranchDivergence>>> {
+    // These characters can change the for-each-ref format string's meaning, so
+    // such a base must skip the fast path.
+    if base_rev.contains([')', '%']) {
+        return Ok(None);
+    }
+    let out = run_git_raw(
+        Some(repo_path),
+        &[
+            "for-each-ref",
+            "refs/heads",
+            &format!("--format=%(refname) %(ahead-behind:{base_rev})"),
+        ],
+        DEFAULT_TIMEOUT,
+    )
+    .await?;
+    if out.code != 0 {
+        return Ok(None);
+    }
+    Ok(parse_ahead_behind(base, &out.stdout_lossy()))
+}
+
+/// Compare branches to one base rev (default branch or compare base); the base itself reports 0/0.
+/// Git >= 2.41 uses one for-each-ref. Refused bases, unreadable output, or any non-zero exit
+/// (unsupported atom, unresolvable base) use per-branch rev-list; spawn errors/timeouts propagate.
 #[tauri::command]
 pub async fn git_branch_divergence(
     repo_path: String,
     base: String,
 ) -> AppResult<Vec<BranchDivergence>> {
     validate_ref_name(&base)?;
+    let base_rev = branch_first_rev(&repo_path, &base).await;
+    if ahead_behind_supported().await {
+        if let Some(rows) = divergence_single_spawn(&repo_path, &base, &base_rev).await? {
+            return Ok(rows);
+        }
+    }
+    divergence_per_branch(&repo_path, &base, &base_rev).await
+}
+
+async fn divergence_per_branch(
+    repo_path: &str,
+    base: &str,
+    base_rev: &str,
+) -> AppResult<Vec<BranchDivergence>> {
     let out = run_git(
-        Some(&repo_path),
+        Some(repo_path),
         &["for-each-ref", "refs/heads", "--format=%(refname)"],
         DEFAULT_TIMEOUT,
     )
@@ -1529,7 +4016,6 @@ pub async fn git_branch_divergence(
         })
         .collect();
 
-    let base_rev = branch_first_rev(&repo_path, &base).await;
     let mut result = Vec::with_capacity(refs.len());
     for (full, name) in refs {
         if name == base {
@@ -1544,7 +4030,7 @@ pub async fn git_branch_divergence(
         // name only (ahead). A bad/unrelated ref just yields 0/0.
         let range = format!("{base_rev}...{full}");
         let counts = run_git_raw(
-            Some(&repo_path),
+            Some(repo_path),
             &["rev-list", "--left-right", "--count", &range],
             DEFAULT_TIMEOUT,
         )
@@ -1635,8 +4121,10 @@ impl BranchRewriteStatus {
     }
 }
 
-/// Classifies a diverged branch against its upstream. Read-only: every spawn is
-/// a `rev-parse`/`rev-list`, so this is safe to call from a menu-open path.
+/// Classifies a diverged branch against its upstream. Read-only: every spawn is a ref
+/// or history read, so this is safe to call from a menu-open path; a read's non-zero
+/// exit, and any failure of the tip read, answers the unknown verdict, and another
+/// failed spawn is the `Err`.
 #[tauri::command]
 pub async fn git_branch_rewrite_status(
     repo_path: String,
@@ -1677,7 +4165,7 @@ pub(crate) async fn branch_rewrite_status(
     if upstream.is_empty() {
         return Ok(BranchRewriteStatus::unknown());
     }
-    let Some(local_tip) = branch_tip_sha(repo_path, branch).await? else {
+    let Ok(Some(local_tip)) = branch_tip_sha(repo_path, branch).await else {
         return Ok(BranchRewriteStatus::unknown());
     };
 
@@ -1938,8 +4426,8 @@ async fn branch_reset_to_upstream_within(
         )));
     }
 
-    // KEEP IN STEP: one wording family with ops.rs's `RESET_HEAD_MOVED` and commit.rs's
-    // `UNDO_HEAD_MOVED` ("… — nothing was <verb>.").
+    // KEEP IN STEP: one wording family with ops.rs's `RESET_HEAD_MOVED`, commit.rs's
+    // `UNDO_HEAD_MOVED` and `git_delete_branch_core`'s moved ref ("… — nothing was <verb>.").
     let moved = || AppError::Git {
         code: 1,
         stderr: format!("{branch} changed since you confirmed — nothing was reset."),
@@ -1984,16 +4472,21 @@ async fn branch_reset_to_upstream_within(
             .await
             .unwrap_or_else(|| checked_out(path)));
     }
-    if current_branch_name(repo_path).await?.as_deref() == Some(branch) {
-        return Err(AppError::Command(format!(
-            "{branch} is checked out here — use Reset to {branch}'s upstream from the \
-             sync controls, which moves your working tree with it."
-        )));
+    if let Some(current) = current_branch_name(repo_path).await? {
+        if holds_branch(repo_path, &current, branch).await {
+            return Err(AppError::Command(format!(
+                "{branch} is checked out here — use Reset to {branch}'s upstream from the \
+                 sync controls, which moves your working tree with it."
+            )));
+        }
     }
-    if let Some(refusal) = branch_operation_refusal(repo_path, branch).await? {
+    if let Some(refusal) = branch_operation_refusal(repo_path, branch, "resetting").await? {
         return Err(AppError::Command(refusal));
     }
-    if branch_tip_sha(repo_path, branch).await?.as_deref() != Some(expected_local_tip) {
+    // `update-ref` writes by `branch`'s spelling, which for an aliased spelling, or a case
+    // twin where refs alias, is another branch's file under a checkout the guards above,
+    // keyed on `branch`'s spelling, miss.
+    if bare_move_tip(repo_path, branch).await?.as_deref() != Some(expected_local_tip) {
         return Err(moved());
     }
     // The reflog line is the one `branch -f` writes, so recovery reads the same.
@@ -2040,7 +4533,9 @@ async fn branch_reset_to_upstream_within(
 ///   and one whose folder is missing as a plain `Command` error, with nothing to open.
 ///
 /// When `branch` IS the current branch there's nothing to avoid switching to, so it
-/// merges in place (conflicts surface in the changes list as usual — no abort).
+/// merges in place (conflicts surface in the changes list as usual — no abort), and
+/// the outcome follows what that merge did to HEAD: unchanged → `"up-to-date"`, moved
+/// to `base`'s tip → `"fast-forward"`, otherwise (or when HEAD can't be read) `"merge"`.
 #[tauri::command]
 pub async fn git_update_branch_from(
     app: tauri::AppHandle,
@@ -2088,6 +4583,115 @@ impl UpdateBranchOutcome {
     }
 }
 
+/// The commit `rev` names, or None when the read fails. Lock-free: callers hold the
+/// working-tree lock.
+async fn commit_oid(repo_path: &str, rev: &str) -> Option<String> {
+    let peeled = format!("{rev}^{{commit}}");
+    let out = run_git_raw(
+        Some(repo_path),
+        &["rev-parse", "--verify", "-q", &peeled],
+        DEFAULT_TIMEOUT,
+    )
+    .await
+    .ok()?;
+    let oid = out.stdout_lossy().trim().to_string();
+    (out.code == 0 && !oid.is_empty()).then_some(oid)
+}
+
+/// The commit HEAD resolves to in the checkout at `checkout`; `None` for an unborn or
+/// unresolvable HEAD, a failed spawn the `Err`. A holder arm merges into that HEAD, so it
+/// acts only when this is the tip of the branch it was asked to move, read under its hold.
+pub(crate) async fn head_commit(checkout: &str) -> AppResult<Option<String>> {
+    let out = run_git_raw(
+        Some(checkout),
+        &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"],
+        DEFAULT_TIMEOUT,
+    )
+    .await?;
+    let oid = out.stdout_lossy().trim().to_string();
+    Ok((out.code == 0 && !oid.is_empty()).then_some(oid))
+}
+
+/// Whether a write through the HEAD of a checkout on `now`, which holds the stored
+/// `branch`, must be refused. A write there goes to `now`'s ref file, so a different leaf
+/// (compared byte for byte) renames or twins `branch`, while a folder-only difference
+/// writes the stored leaf in place; a HEAD that resolves to no commit (`head_resolves`
+/// false) under any other spelling is refused too, since git can't read it there.
+pub(crate) fn writes_through_another_spelling(
+    now: &str,
+    branch: &str,
+    head_resolves: bool,
+) -> bool {
+    let leaf = |name: &str| name.rsplit('/').next().map(str::to_owned);
+    leaf(now) != leaf(branch) || (!head_resolves && now != branch)
+}
+
+/// The refusal for a checkout that [`writes_through_another_spelling`] stops: a retry
+/// refuses alike until that checkout names the branch exactly.
+pub(crate) fn other_spelling_message(holder: &str, now: &str, branch: &str) -> String {
+    format!(
+        "The checkout at {holder} is on {now}, a different capitalization of {branch}, so \
+         nothing was updated there. Check out {branch} by its exact name there, then try \
+         again. {branch} is unchanged."
+    )
+}
+
+/// The refusal for a checkout that no longer holds `branch` at its tip under its hold; a
+/// retry re-reads and takes whichever arm then applies.
+fn switched_away_message(holder: &str, branch: &str) -> String {
+    format!(
+        "The checkout at {holder} switched away from {branch} before it could be updated — \
+         try again. {branch} is unchanged."
+    )
+}
+
+/// [`update_branch_from`]'s verdict on merging in place through HEAD.
+#[derive(Debug, PartialEq, Eq)]
+enum InPlace {
+    Merge,
+    /// The current checkout is not on `branch`: the holder and bare arms update it.
+    NotHeld,
+    /// Refused: on a store whose names alias, a bare write would move the ref under HEAD.
+    Moved,
+}
+
+/// [`InPlace`] for a checkout `holds` (by [`holds_branch`]) on the exact name or another
+/// spelling of the stored branch. Another spelling merges only where the store's names can
+/// alias (`can_alias`, read strictly) and HEAD is the branch's tip under the hold. Only the
+/// truth-table test reaches the `can_alias` and HEAD-at-tip conjuncts: with stable reads
+/// `holds` is already false for another spelling where names can't alias, and an aliased
+/// spelling's HEAD leaves the tip only across a race.
+fn in_place_gate(
+    exact_name: bool,
+    holds: bool,
+    can_alias: bool,
+    head: Option<&str>,
+    tip: Option<&str>,
+) -> InPlace {
+    if !holds {
+        InPlace::NotHeld
+    } else if exact_name {
+        InPlace::Merge
+    } else if !can_alias {
+        InPlace::NotHeld
+    } else if head.is_none() || head != tip {
+        InPlace::Moved
+    } else {
+        InPlace::Merge
+    }
+}
+
+/// The in-place arm's outcome, read from what the merge did rather than a pre-probe:
+/// the user's `merge.ff` decides whether git fast-forwards or makes a merge commit.
+/// Only two successful reads may claim "up-to-date" or "fast-forward"; else "merge".
+fn in_place_outcome(before: Option<&str>, after: Option<&str>, base: Option<&str>) -> &'static str {
+    match (before, after) {
+        (Some(b), Some(a)) if a == b => "up-to-date",
+        (Some(_), Some(a)) if base == Some(a) => "fast-forward",
+        _ => "merge",
+    }
+}
+
 /// Testable core of [`git_update_branch_from`] — takes a plain `&AppState` so
 /// real-repo tokio tests can drive it (mirrors `git::ops`' `*_core` pairs).
 /// `session_paths` (the agent-session registry's worktree set) and `app_data_root` (the
@@ -2102,6 +4706,12 @@ pub(crate) async fn update_branch_from(
 ) -> AppResult<UpdateBranchOutcome> {
     validate_branch_name(branch)?;
     validate_branch_name(base)?;
+    // A case variant of a stored branch acts as that branch from here on, so the marker
+    // checks below see the name its marker is minted under. Read before the hold, which is
+    // safe: every write re-reads under one, through a checkout's HEAD that `holds_branch`
+    // matches, or through `bare_move_tip`, which refuses a name renamed meanwhile.
+    let stored = stored_branch_spelling(repo_path, branch).await?;
+    let branch = stored.as_str();
     if branch == base {
         return Err(AppError::InvalidArgument(
             "a branch can't be updated from itself".to_string(),
@@ -2134,8 +4744,45 @@ pub(crate) async fn update_branch_from(
     // `branch` by its tip sha.
     let base_rev = branch_first_rev(repo_path, base).await;
 
-    // The current branch is already checked out, so just merge in place.
-    if current.as_deref() == Some(branch) {
+    // The current branch is already checked out, so just merge in place. The merge
+    // reads only HEAD and `base`, so an aliased spelling of it lands here too, once
+    // `in_place_gate` has seen HEAD at the branch's tip under this hold.
+    let holds = match current.as_deref() {
+        Some(current) => holds_branch(repo_path, current, branch).await,
+        None => false,
+    };
+    let exact_name = current.as_deref() == Some(branch);
+    let mut can_alias = false;
+    let (mut head, mut tip) = (None, None);
+    if holds && !exact_name {
+        can_alias = refs_can_alias_strict(repo_path).await?;
+        if can_alias {
+            head = head_commit(repo_path).await?;
+            tip = branch_tip_sha(repo_path, branch).await?;
+        }
+    }
+    let in_place = match in_place_gate(
+        exact_name,
+        holds,
+        can_alias,
+        head.as_deref(),
+        tip.as_deref(),
+    ) {
+        InPlace::Merge => true,
+        InPlace::NotHeld => false,
+        InPlace::Moved => {
+            return Err(AppError::Command(switched_away_message(repo_path, branch)));
+        }
+    };
+    if let Some(current) = current.as_deref().filter(|_| in_place) {
+        // HEAD resolves: an unborn one was refused above, under this hold.
+        if writes_through_another_spelling(current, branch, true) {
+            return Err(AppError::Command(other_spelling_message(
+                repo_path, current, branch,
+            )));
+        }
+    }
+    if in_place {
         let already_unmerged = crate::git::ops::unmerged_paths(repo_path).await;
         // A fetch can't change git's own refusal verdict, so a blocked merge skips the
         // network wait that only the ignored-file check needs.
@@ -2161,6 +4808,7 @@ pub(crate) async fn update_branch_from(
                 }
             }
         }
+        let head_before = commit_oid(repo_path, "HEAD").await;
         // Raw: a conflicted merge reports entirely on stdout and leaves stderr
         // empty (measured, git 2.51.1), which a stderr-only error renders as
         // "git exited with code 1". Lock-free runners only — the hold is ours.
@@ -2180,10 +4828,14 @@ pub(crate) async fn update_branch_from(
             )
             .await);
         }
-        return Ok(UpdateBranchOutcome::unheld("merge"));
+        return Ok(UpdateBranchOutcome::unheld(in_place_outcome(
+            head_before.as_deref(),
+            commit_oid(repo_path, "HEAD").await.as_deref(),
+            commit_oid(repo_path, &base_rev).await.as_deref(),
+        )));
     }
 
-    // Read under THIS hold: the holder and diverged arms below pin it too.
+    // Read under THIS hold: the diverged arm below pins it too.
     let Some(branch_tip) = branch_tip_sha(repo_path, branch).await? else {
         return Err(AppError::InvalidArgument(format!(
             "unknown branch: {branch}"
@@ -2210,8 +4862,9 @@ pub(crate) async fn update_branch_from(
     .await?;
     let fast_forward = ff.code == 0;
 
-    // Both ends are pinned under THIS hold, because the holder and diverged arms below
-    // release it: either ref can move meanwhile.
+    // Pinned under THIS hold, because the holder and diverged arms below release it: the
+    // base for both, the branch's tip for the diverged arm, which a holder re-reads under
+    // its own hold.
     let base_out = run_git_raw(
         Some(repo_path),
         &[
@@ -2234,10 +4887,10 @@ pub(crate) async fn update_branch_from(
     // A branch another checkout holds is updated INSIDE that checkout. Clearing a dead
     // update's holder takes ADMIN and removes its checkout under THIS hold: a bounded,
     // try-only exception to the nesting rule, rare once `claim_dead_updates_for_branch` ran.
-    let mut holder = worktree_holding_branch(repo_path, branch).await;
+    let mut holder = worktree_holding_branch_checked(repo_path, branch).await?;
     if let Some(path) = holder.as_deref() {
         if clear_update_holder(state, repo_path, branch, path).await? {
-            holder = worktree_holding_branch(repo_path, branch).await;
+            holder = worktree_holding_branch_checked(repo_path, branch).await?;
         }
     }
     if let Some(holder) = holder {
@@ -2267,17 +4920,35 @@ pub(crate) async fn update_branch_from(
             std::fs::create_dir_all(root).map_err(AppError::Io)?;
         }
         let marker = crate::git::update_marker::UpdateMarker::create_for(&tmp, branch)?;
-        // No task takes two locks of one domain: release this checkout's first.
+        // Two sibling checkouts' working-tree locks are never held together (only a
+        // submodule accept nests, parent then child): release this checkout's first.
         drop(guard);
         let result = update_in_holder(state, &holder, branch, base, &pins.base_sha, merge).await;
         settle_marker(Some(marker), &tmp.to_string_lossy());
         return result;
     }
 
-    // `fetch .` refuses a branch checked out anywhere, so it runs only for an UNHELD one:
-    // the current branch took the in-place arm and every held one the holder arm. Its
-    // SOURCE resolves tag-first like any rev; the destination is spelled in full so it
-    // can only ever name the branch.
+    // A rebase or bisect working on `branch` usually lists its checkout as detached, so no
+    // holder took it above. git's own refusal in either bare arm is keyed on spelling, so
+    // an operation recorded on a case variant would let the ref move under it.
+    if let Some(refusal) = branch_operation_refusal(repo_path, branch, "updating").await? {
+        return Err(AppError::Command(refusal));
+    }
+
+    // Both bare arms below write the ref by `branch`'s spelling: for a case twin where refs
+    // alias, git writes a loose file that the twin's spelling also reads, under any
+    // checkout on the twin, which git's own checked-out test (keyed on spelling) misses.
+    if bare_move_tip(repo_path, branch).await?.is_none() {
+        return Err(AppError::InvalidArgument(format!(
+            "unknown branch: {branch}"
+        )));
+    }
+
+    // `fetch .` refuses a branch checked out under its own spelling, so it runs only for
+    // an UNHELD one: the current branch took the in-place arm, every held one the holder
+    // arm, and a twin was refused above where refs can alias. Its SOURCE resolves
+    // tag-first like any rev; the destination is spelled in full so it can only ever name
+    // the branch.
     if fast_forward {
         run_git(
             Some(repo_path),
@@ -2331,7 +5002,7 @@ fn is_session_holder(
 ) -> bool {
     use crate::git::worktree::normalize_wt_path;
     let holder = normalize_wt_path(holder);
-    branch.starts_with(SESSION_BRANCH_PREFIX)
+    is_session_branch_name(branch)
         || session_paths.iter().any(|p| normalize_wt_path(p) == holder)
         || app_data_root.is_some_and(|root| holder.starts_with(&format!("{root}/")))
 }
@@ -2362,8 +5033,10 @@ enum HolderMerge {
 /// here runs on lock-free runners because the hold is ours.
 ///
 /// The merge takes `base_sha`, the base PINNED under the first hold, so a base that
-/// moved after the pin cannot change what lands. A branch that already contains the pin
-/// by the time the hold is taken answers `"up-to-date"` without merging.
+/// moved after the pin cannot change what lands, and runs only while the holder's HEAD
+/// is the branch's tip read under the holder's own hold, which may be past the first
+/// read's. A branch that already contains the pin by the time the hold is taken answers
+/// `"up-to-date"` without merging.
 async fn update_in_holder(
     state: &AppState,
     holder: &str,
@@ -2387,15 +5060,40 @@ async fn update_in_holder(
     let _guard = acquire_repo_lock(&domain, LOCK_WAIT_TIMEOUT, "a branch update").await?;
 
     // Re-checked under the hold, in order: the holder was found before it was taken.
-    if current_branch_name(holder).await?.as_deref() != Some(branch) {
+    // Everything below acts on the holder's HEAD, never on `branch`'s spelling, so the
+    // checkout must still hold the branch under a spelling a write there keeps, and HEAD
+    // must be the branch's tip as read under this hold. In the merge arm a commit made
+    // there since the first read is merged into (the fast-forward arm fails on it), and
+    // an unborn HEAD, which would take the merge as its first commit, is refused.
+    let now = current_branch_name(holder).await?;
+    let still = match now.as_deref() {
+        Some(now) => {
+            holds_branch(holder, now, branch).await
+                && spelling_reaches_branch(holder, now, branch).await?
+        }
+        None => false,
+    };
+    let head = if still {
+        head_commit(holder).await?
+    } else {
+        None
+    };
+    if let Some(now) = now.as_deref().filter(|_| still) {
+        if writes_through_another_spelling(now, branch, head.is_some()) {
+            let message = other_spelling_message(holder, now, branch);
+            return Err(branch_held("moved", holder, branch, message));
+        }
+    }
+    let at_tip = match head.as_deref() {
+        Some(head) => branch_tip_sha(holder, branch).await?.as_deref() == Some(head),
+        None => false,
+    };
+    if !at_tip {
         return Err(branch_held(
             "moved",
             holder,
             branch,
-            format!(
-                "The checkout at {holder} switched away from {branch} before it could be \
-                 updated — try again. {branch} is unchanged."
-            ),
+            switched_away_message(holder, branch),
         ));
     }
     // The reads `ops::refuse_mid_op_for` gates on, split so the refusal can name the
@@ -2647,7 +5345,8 @@ async fn update_worktree_path(repo_path: &str) -> AppResult<std::path::PathBuf> 
 }
 
 /// The two refs an update is planned against, resolved under the first working-tree
-/// hold so nothing that moves afterwards can change what lands on the branch.
+/// hold so nothing that moves afterwards can change what lands on the branch. Only the
+/// diverged arm's [`verify_pin_and_merge`] reads `branch_tip`.
 struct UpdatePins {
     branch_tip: String,
     base_sha: String,
@@ -2655,6 +5354,14 @@ struct UpdatePins {
 
 /// Enumerate stored names so case-insensitive loose-ref lookups cannot alias a branch.
 pub(crate) async fn branch_exists_exact(repo_path: &str, name: &str) -> AppResult<bool> {
+    Ok(stored_branch_names(repo_path)
+        .await?
+        .iter()
+        .any(|stored| stored == name))
+}
+
+/// Every stored branch name, from one `for-each-ref` over `refs/heads/`.
+async fn stored_branch_names(repo_path: &str) -> AppResult<Vec<String>> {
     let refs = run_git(
         Some(repo_path),
         &["for-each-ref", "--format=%(refname)", "refs/heads/"],
@@ -2664,29 +5371,255 @@ pub(crate) async fn branch_exists_exact(repo_path: &str, name: &str) -> AppResul
     Ok(refs
         .stdout_lossy()
         .lines()
-        .any(|line| line.strip_prefix("refs/heads/") == Some(name)))
+        .filter_map(|line| line.strip_prefix("refs/heads/"))
+        .map(str::to_string)
+        .collect())
 }
 
-/// The sha `refs/heads/<branch>` points at, or `None` when there is no such branch.
-/// The FULL ref path is the point: under a bare `rev-parse <branch>` a tag sharing
-/// the name would shadow it, and the pin would then guard the wrong object.
+/// How a branch name stands against the stored names, letter case folded by
+/// [`eq_ignoring_case`].
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum BranchSpelling {
+    /// An exact ref at `tip`; where the twin check ran, no other stored name equal to it
+    /// ignoring case.
+    Own { tip: String },
+    /// No exact ref, git reads a ref by this spelling, and exactly this one stored name
+    /// equals it ignoring case.
+    StoredAs(String),
+    /// An exact ref at `tip`, and `twin`, another stored name equal to it ignoring case.
+    Twin { tip: String, twin: String },
+    /// No exact ref, git reads a ref by this spelling, and two or more stored names equal
+    /// it ignoring case; `first` and `second` are the first two in refname order. git
+    /// reads the one loose twin, and no tip is offered: a write would move it by a name
+    /// it doesn't store.
+    FoldedTwins { first: String, second: String },
+    /// No exact ref, and either git reads no ref by this spelling or no stored name
+    /// equals it ignoring case.
+    Missing,
+}
+
+/// Classifies `name` by [`exact_branch_tip`], then by one listing of the stored names
+/// only when the answer needs it: with `find_twin` false an exact ref answers `Own`
+/// unlisted, for a site that only asks whether the name is stored under another
+/// spelling. Without an exact ref, a spelling git reads no ref by is `Missing` unlisted:
+/// only the disk decides whether two spellings name one branch, so a case-sensitive disk
+/// (or a packed-only stored name) never swaps one in. A failed `for-each-ref` read is the
+/// `Err`; any `show-ref` failure reads as no ref, so it classes as `Missing`.
+pub(crate) async fn branch_spelling(
+    repo_path: &str,
+    name: &str,
+    find_twin: bool,
+) -> AppResult<BranchSpelling> {
+    let exact = exact_branch_tip(repo_path, name).await?;
+    if let (Some(tip), false) = (&exact, find_twin) {
+        return Ok(BranchSpelling::Own { tip: tip.clone() });
+    }
+    if exact.is_none() && shown_branch_tip(repo_path, name).await?.is_none() {
+        return Ok(BranchSpelling::Missing);
+    }
+    let stored = stored_branch_names(repo_path).await?;
+    let mut others = stored
+        .into_iter()
+        .filter(|stored| stored != name && eq_ignoring_case(stored, name));
+    let first = others.next();
+    let second = others.next();
+    Ok(match (exact, first, second) {
+        (Some(tip), None, _) => BranchSpelling::Own { tip },
+        (Some(tip), Some(twin), _) => BranchSpelling::Twin { tip, twin },
+        (None, Some(stored), None) => BranchSpelling::StoredAs(stored),
+        (None, Some(first), Some(second)) => BranchSpelling::FoldedTwins { first, second },
+        (None, None, _) => BranchSpelling::Missing,
+    })
+}
+
+/// `name` as git stores it: the stored name when git reads `name` as that one case
+/// variant's ref ([`BranchSpelling::StoredAs`]), else `name` itself, folded twins
+/// included: no single stored name answers there, and [`bare_move_tip`] refuses them.
+/// A branch literally named `@` (which git stores and pushes, but no rev-taking site
+/// admits) passes [`validate_ref_name`] alone and answers itself: it has no case variant.
+pub(crate) async fn stored_branch_spelling(repo_path: &str, name: &str) -> AppResult<String> {
+    if name == "@" {
+        validate_ref_name(name)?;
+        return Ok(name.to_string());
+    }
+    Ok(match branch_spelling(repo_path, name, false).await? {
+        BranchSpelling::StoredAs(stored) => stored,
+        _ => name.to_string(),
+    })
+}
+
+/// Whether this repository's ref names can alias one another, read from the disk rather
+/// than `core.ignorecase`, which a user may set false on a disk that still folds case. A
+/// reftable repository, recognized by [`is_reftable_store`], never aliases, since its ref
+/// names are table keys rather than file names; any other answers by its disk. A common
+/// dir that can't be resolved, or a disk probe that fails, counts as aliasing, toward
+/// refusing.
+pub(crate) async fn refs_can_alias(repo_path: &str) -> bool {
+    refs_can_alias_strict(repo_path).await.unwrap_or(true)
+}
+
+/// [`refs_can_alias`] for a caller whose `true` authorizes a write through a checkout on
+/// another spelling: a common dir that can't be resolved, or a disk probe that fails, is
+/// the `Err`, never "can alias".
+pub(crate) async fn refs_can_alias_strict(repo_path: &str) -> AppResult<bool> {
+    let common = crate::git::worktree::git_common_dir(repo_path).await?;
+    Ok(refs_can_alias_at(std::path::Path::new(&common))?)
+}
+
+/// Whether a checkout on `now`, which [`holds_branch`] says holds the stored `branch`, may
+/// be written through for it, as far as the store can tell: the same name, or a store whose
+/// names alias ([`refs_can_alias_strict`]). Where names can't alias, two spellings are two
+/// refs whatever `holds_branch`'s conservative reads answered. No spawn for the same name.
+pub(crate) async fn spelling_reaches_branch(
+    checkout: &str,
+    now: &str,
+    branch: &str,
+) -> AppResult<bool> {
+    if now == branch {
+        return Ok(true);
+    }
+    refs_can_alias_strict(checkout).await
+}
+
+/// [`refs_can_alias`] over a resolved common dir: false for a reftable store, else
+/// [`refs_dir_folds_case`].
+fn refs_can_alias_at(common: &std::path::Path) -> std::io::Result<bool> {
+    if is_reftable_store(common) {
+        return Ok(false);
+    }
+    refs_dir_folds_case(common)
+}
+
+/// Whether `common` holds a reftable ref store: `reftable/tables.list` beside a
+/// `refs/heads` that is a FILE, the stub `git init --ref-format=reftable` leaves (git
+/// 2.51.1). A files repository keeps its branches in a `refs/heads` directory, so a stray
+/// `reftable` folder beside one never reads as reftable.
+fn is_reftable_store(common: &std::path::Path) -> bool {
+    common.join("refs").join("heads").is_file()
+        && common.join("reftable").join("tables.list").is_file()
+}
+
+/// Whether `<common>/refs` exists and its upper-cased spelling `REFS` resolves too; a
+/// missing `refs` answers true, and a read that fails is the `Err`.
+fn refs_dir_folds_case(common: &std::path::Path) -> std::io::Result<bool> {
+    if !common.join("refs").try_exists()? {
+        return Ok(true);
+    }
+    common.join("REFS").try_exists()
+}
+
+/// The refusal for a bare move of `branch` beside `twin`, a stored name that differs
+/// from it only in letter case.
+pub(crate) fn twin_refusal(branch: &str, twin: &str) -> AppError {
+    AppError::Command(format!(
+        "{branch} and {twin} differ only in letter case, which this disk can't keep \
+         apart. Rename one of them, then try again."
+    ))
+}
+
+/// The refusal for minting `name` beside `twin`, a stored name that differs from it only
+/// in letter case.
+fn new_name_twin_refusal(name: &str, twin: &str) -> AppError {
+    AppError::Command(format!(
+        "{name} differs from the existing branch {twin} only in letter case, which this \
+         disk can't keep apart. Use a different name, or rename {twin} first."
+    ))
+}
+
+/// The stored name that a new branch `name` would be a case twin of, folded as
+/// [`branch_spelling`] folds. `None` when `name` itself is stored, so git's own "already
+/// exists" answers, and `replaces` (the branch a rename moves off) never counts.
+fn case_twin_of<'a>(stored: &'a [String], name: &str, replaces: Option<&str>) -> Option<&'a str> {
+    if stored.iter().any(|stored| stored == name) {
+        return None;
+    }
+    stored
+        .iter()
+        .map(String::as_str)
+        .find(|stored| Some(*stored) != replaces && eq_ignoring_case(stored, name))
+}
+
+/// The twin check shared by the routes that mint a branch name here (create, rename,
+/// remote checkout, the autostash tracking arm, new-branch worktree add): refuses `name`
+/// when a stored name other than `replaces` equals it ignoring case and refs can alias
+/// ([`refs_can_alias`]), since git refuses only a twin of a LOOSE ref. Takes no lock: each
+/// caller supplies its hold, and only a call inside the config-write mutex held through
+/// the write makes check-then-create atomic. A failed listing is the `Err`; the disk is
+/// probed only when a stored name folds to `name`. It first refuses any `name` that
+/// [`validate_branch_name`] refuses, so a route that mints through here can't compare a rev
+/// expression's literal spelling while git creates the branch it expands to.
+pub(crate) async fn refuse_new_name_twin(
+    repo_path: &str,
+    name: &str,
+    replaces: Option<&str>,
+) -> AppResult<()> {
+    validate_branch_name(name)?;
+    let stored = stored_branch_names(repo_path).await?;
+    let Some(twin) = case_twin_of(&stored, name, replaces) else {
+        return Ok(());
+    };
+    if refs_can_alias(repo_path).await {
+        return Err(new_name_twin_refusal(name, twin));
+    }
+    Ok(())
+}
+
+/// The tip a bare move of `branch` (a ref write no checkout's HEAD goes through) compares
+/// against: the exact tip of a branch with its own ref, a twin's included where refs
+/// can't alias; `None` without an exact ref. A twin where refs can alias is the
+/// [`twin_refusal`]: git writes a loose file that the twin's spelling also reads, under
+/// any checkout on the twin. Folded twins are refused too. A failed read is the `Err`.
+pub(crate) async fn bare_move_tip(repo_path: &str, branch: &str) -> AppResult<Option<String>> {
+    let spelling = branch_spelling(repo_path, branch, true).await?;
+    let can_alias =
+        matches!(spelling, BranchSpelling::Twin { .. }) && refs_can_alias(repo_path).await;
+    bare_move_gate(branch, spelling, can_alias)
+}
+
+/// [`bare_move_tip`]'s verdict for a classified `branch`; `can_alias` is read only for a
+/// twin.
+fn bare_move_gate(
+    branch: &str,
+    spelling: BranchSpelling,
+    can_alias: bool,
+) -> AppResult<Option<String>> {
+    match spelling {
+        BranchSpelling::Own { tip } => Ok(Some(tip)),
+        BranchSpelling::Twin { twin, .. } if can_alias => Err(twin_refusal(branch, &twin)),
+        BranchSpelling::Twin { tip, .. } => Ok(Some(tip)),
+        // Whatever the disk probe says: git read `branch` through a name it doesn't store,
+        // which only aliasing does. The pair named is the variant's first two stored names.
+        BranchSpelling::FoldedTwins { first, second } => Err(twin_refusal(&first, &second)),
+        BranchSpelling::StoredAs(_) | BranchSpelling::Missing => Ok(None),
+    }
+}
+
+/// The branch's tip for the exact name, or for a spelling the filesystem aliases to its
+/// loose ref (a checkout's `Chore/z` for a stored `chore/z`), never git's ref-search
+/// fallback or a tag; a failed exact read, or a failed `show-ref` spawn, is the `Err`.
+/// Destructive callers read [`exact_branch_tip`].
 pub(crate) async fn branch_tip_sha(repo_path: &str, branch: &str) -> AppResult<Option<String>> {
-    validate_branch_name(branch)?;
+    if let Some(tip) = exact_branch_tip(repo_path, branch).await? {
+        return Ok(Some(tip));
+    }
+    shown_branch_tip(repo_path, branch).await
+}
+
+/// `refs/heads/<name>` as `show-ref --verify` reads it: it opens the loose file by the
+/// given spelling (so a case-insensitive filesystem may answer another spelling's file)
+/// and, unlike `rev-parse`, searches no other prefix. Any non-zero exit is `None`.
+async fn shown_branch_tip(repo_path: &str, name: &str) -> AppResult<Option<String>> {
+    let full_ref = branch_full_ref(name)?;
     let out = run_git_raw(
         Some(repo_path),
-        &[
-            "rev-parse",
-            "--verify",
-            "--quiet",
-            &format!("refs/heads/{branch}"),
-        ],
+        &["show-ref", "--verify", "--hash", &full_ref],
         DEFAULT_TIMEOUT,
     )
     .await?;
     if out.code != 0 {
         return Ok(None);
     }
-    Ok(Some(out.stdout_lossy().trim().to_string()))
+    Ok(full_object_id(out.stdout_lossy().trim()).ok())
 }
 
 /// The diverged arm, run with the working-tree lock RELEASED: `worktree
@@ -2797,7 +5730,9 @@ async fn verify_pin_and_merge(
     let domain = state.working_tree_lock(repo_path).await;
     let _guard = acquire_repo_lock(&domain, LOCK_WAIT_TIMEOUT, "a branch update").await?;
 
-    if branch_tip_sha(repo_path, branch).await?.as_deref() != Some(pins.branch_tip.as_str()) {
+    // A twin created at the pinned commit while the worktree materialized would pass a
+    // plain tip compare, so the tip is read as a bare move reads it.
+    if bare_move_tip(repo_path, branch).await?.as_deref() != Some(pins.branch_tip.as_str()) {
         return Err(AppError::Command(format!(
             "{branch} moved while this update was running — try again to see where it stands."
         )));
@@ -2892,16 +5827,22 @@ async fn verify_pin_and_merge(
 }
 
 /// Whether a commit is reachable from any remote-tracking ref (`refs/remotes/*`) —
-/// i.e. it has been pushed. Gates the History-tab commit-comment surface, which can
-/// only anchor a comment on a commit the forge already knows about. The sha is
-/// validated (hex) BEFORE spawning git. `Ok(false)` comes only from a read that
-/// succeeded and matched no ref; any failed run is an Err, since the UI would read
-/// a defaulted false as "not pushed". git exits nonzero for a well-formed sha the
-/// repo lacks (pinned by `commit_on_remote_errs_for_an_unknown_oid`), so an empty
-/// answer from exit 0 is a real "not on a remote".
+/// i.e. it has been pushed. Gates the History-tab comment surface and GUI Undo's
+/// no-upstream check, so a failed run is an Err, never a defaulted "not pushed". The
+/// sha is validated (hex) BEFORE spawning git. `--contains` exits 0 while skipping a
+/// ref whose tip object is missing, so an empty answer stands only once a plain
+/// listing exits 0 (nonzero on a missing tip object). Out of reach here (git 2.51.1):
+/// both skip an unparseable ref file with only a warning, and a missing ANCESTOR
+/// object makes `--contains` over-report, which errs toward "pushed".
 #[tauri::command]
 pub async fn commit_on_remote(repo_path: String, sha: String) -> AppResult<bool> {
     crate::git::history::validate_hash(&sha)?;
+    let failed = |out: &crate::git::runner::GitOutput| {
+        AppError::Command(format!(
+            "couldn't check whether {sha} is on a remote.\n{}",
+            out.full_failure_text()
+        ))
+    };
     let out = run_git_raw(
         Some(&repo_path),
         &[
@@ -2915,42 +5856,176 @@ pub async fn commit_on_remote(repo_path: String, sha: String) -> AppResult<bool>
     )
     .await?;
     if out.code != 0 {
-        return Err(AppError::Command(format!(
-            "couldn't check whether {sha} is on a remote.\n{}",
-            out.full_failure_text()
-        )));
+        return Err(failed(&out));
     }
-    Ok(!out.stdout_lossy().trim().is_empty())
+    if !out.stdout_lossy().trim().is_empty() {
+        return Ok(true);
+    }
+    let tips = run_git_raw(
+        Some(&repo_path),
+        &["for-each-ref", "refs/remotes", "--format=%(objecttype)"],
+        DEFAULT_TIMEOUT,
+    )
+    .await?;
+    if tips.code != 0 {
+        return Err(failed(&tips));
+    }
+    Ok(false)
 }
 
-/// Count of commits reachable from `HEAD` but not from any remote-tracking ref —
-/// i.e. unpublished anywhere. The History tab uses this to mark "not pushed" rows on
-/// a branch with NO upstream, where "ahead of upstream" is undefined: the fork point
-/// and everything below it live on `origin/<base>` and ARE published. A repo with no
-/// remotes yields the full `HEAD` count. Only an unborn `HEAD` maps to `0`; any other
-/// failed run is an Err, never a defaulted count. The healthy path is one spawn: the
-/// unborn probe runs only after rev-list fails.
+/// What git_unpushed_count counted against.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum UnpushedBasis {
+    Remotes,
+    DefaultBranch,
+    OnDefaultBranch,
+    Unresolved,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UnpushedCount {
+    pub count: u32,
+    pub basis: UnpushedBasis,
+    /// Some only for DefaultBranch and OnDefaultBranch.
+    pub default_branch: Option<String>,
+    /// The full oid HEAD resolved to when the count was taken, the identity the
+    /// frontend pairs the count with its log by; `None` only on an unborn HEAD.
+    pub head_oid: Option<String>,
+}
+
+/// Commits on `HEAD` the History tab marks "not pushed" on a branch with NO upstream,
+/// and what they were counted against. With any object-resolving remote-tracking ref,
+/// or any configured remote, it counts `HEAD --not --remotes` (`Remotes`; every
+/// commit while nothing was fetched). With no configured remote it counts past the
+/// verified local default branch (`DefaultBranch`, detached HEAD included); on that
+/// branch itself, or with no verifiable default, every `HEAD` commit counts
+/// (`OnDefaultBranch` hides the arrows only; `Unresolved` keeps them). Only an unborn
+/// `HEAD` answers 0; any failed run, the remote listing included, is an Err. Spawns:
+/// the ref probe, the HEAD read and rev-list, plus the remote listing when no remote
+/// ref resolved.
+/// The no-remote paths add git_default_branch's up to 4 (no remote to sweep), run
+/// concurrently with the HEAD-branch read, then the verify (only when a default
+/// resolved).
 #[tauri::command]
-pub async fn git_unpushed_count(repo_path: String) -> AppResult<u32> {
+pub async fn git_unpushed_count(repo_path: String) -> AppResult<UnpushedCount> {
     let failed =
         |text: String| AppError::Command(format!("couldn't count the unpushed commits.\n{text}"));
-    // Only an unborn HEAD answers 0.
-    let out = match crate::git::history::read_unless_unborn(
+    // A dangling refs/remotes/*/HEAD symref prints nothing here, matching what
+    // `--remotes` can exclude; `--count` applies after that skip (git 2.51.1).
+    let probe = run_git_raw(
+        Some(&repo_path),
+        &[
+            "for-each-ref",
+            "--count=1",
+            "--format=%(objectname)",
+            "refs/remotes",
+        ],
+        DEFAULT_TIMEOUT,
+    )
+    .await
+    .map_err(|e| failed(e.to_string()))?;
+    if probe.code != 0 {
+        return Err(failed(probe.full_failure_text()));
+    }
+    let has_remote_refs = probe.stdout_lossy().lines().any(|l| !l.trim().is_empty());
+    // A configured remote with nothing fetched yet has received none of HEAD, so it
+    // keeps the remotes basis; a failed listing errs rather than reading as none.
+    let has_remote = has_remote_refs
+        || !crate::git::remote::git_remotes(repo_path.clone())
+            .await
+            .map_err(|e| failed(e.to_string()))?
+            .is_empty();
+
+    let mut default_ref = None;
+    let (basis, default_branch) = if has_remote {
+        (UnpushedBasis::Remotes, None)
+    } else {
+        // Independent reads, joined so the count's latency after a commit isn't
+        // their sum; boxed to keep the command future small.
+        let (default, head) = tokio::join!(
+            Box::pin(git_default_branch(repo_path.clone())),
+            Box::pin(current_branch_name(&repo_path)),
+        );
+        let default = default.map_err(|e| failed(e.to_string()))?;
+        let head = head.map_err(|e| failed(e.to_string()))?;
+        match default {
+            None => (UnpushedBasis::Unresolved, None),
+            Some(name) => {
+                // Only git_default_branch's main/master fallback verifies its ref; a
+                // remote HEAD's target can name a branch with no local ref.
+                let full = format!("refs/heads/{name}");
+                let verify = run_git_raw(
+                    Some(&repo_path),
+                    &["rev-parse", "--verify", "--quiet", &full],
+                    DEFAULT_TIMEOUT,
+                )
+                .await
+                .map_err(|e| failed(e.to_string()))?;
+                match verify.code {
+                    0 => {
+                        if head.as_deref() == Some(name.as_str()) {
+                            (UnpushedBasis::OnDefaultBranch, Some(name))
+                        } else {
+                            default_ref = Some(full);
+                            (UnpushedBasis::DefaultBranch, Some(name))
+                        }
+                    }
+                    1 => (UnpushedBasis::Unresolved, None),
+                    _ => return Err(failed(verify.full_failure_text())),
+                }
+            }
+        }
+    };
+
+    // HEAD resolves ONCE and the count runs from that oid, so the oid returned is the
+    // commit counted from even when HEAD moves mid-read. Only an unborn HEAD answers 0.
+    let resolved = match crate::git::history::read_unless_unborn(
         &repo_path,
-        &["rev-list", "--count", "HEAD", "--not", "--remotes"],
+        &["rev-parse", "--verify", "HEAD^{commit}"],
         DEFAULT_TIMEOUT,
     )
     .await
     {
         Ok(Some(out)) => out,
-        Ok(None) => return Ok(0),
+        Ok(None) => {
+            return Ok(UnpushedCount {
+                count: 0,
+                basis,
+                default_branch,
+                head_oid: None,
+            })
+        }
         Err(e) => return Err(failed(e.to_string())),
     };
+    let head_oid = resolved.stdout_lossy().trim().to_string();
+    if head_oid.is_empty() {
+        return Err(failed("HEAD resolved to nothing".into()));
+    }
+    let mut args = vec!["rev-list", "--count", head_oid.as_str()];
+    match (&basis, &default_ref) {
+        (UnpushedBasis::Remotes, _) => args.extend(["--not", "--remotes"]),
+        (_, Some(full)) => args.extend(["--not", full.as_str()]),
+        _ => {}
+    }
+    let out = run_git_raw(Some(&repo_path), &args, DEFAULT_TIMEOUT)
+        .await
+        .map_err(|e| failed(e.to_string()))?;
+    if out.code != 0 {
+        return Err(failed(out.full_failure_text()));
+    }
     let stdout = out.stdout_lossy();
-    stdout
+    let count = stdout
         .trim()
         .parse()
-        .map_err(|_| failed(format!("unexpected rev-list output: {}", stdout.trim())))
+        .map_err(|_| failed(format!("unexpected rev-list output: {}", stdout.trim())))?;
+    Ok(UnpushedCount {
+        count,
+        basis,
+        default_branch,
+        head_oid: Some(head_oid),
+    })
 }
 
 /// A process-unique suffix for the throwaway worktree directory name.
@@ -2963,9 +6038,708 @@ fn unique_suffix() -> String {
     format!("{}-{}", std::process::id(), nanos)
 }
 
+/// The `holder` of the publish hold's `Busy`.
+const PUBLISH_HOLDER: &str = "a repository publish";
+
+/// The branches repository publishes in this process are pushing: (entry id, repository
+/// key, branch). Advisory: a publish's registration and a route's check share no lock, and
+/// when `repo_identity` fails on one side only the two key differently, so the hold fails
+/// open. Out of reach: the MCP server and a terminal. Branch reset is deliberately not held;
+/// a worktree removal that meets the hold keeps the branch without saying why; and each
+/// provider reads HEAD again before its push, so a switch between that read and the one
+/// this hold registers pushes a branch the hold does not cover.
+static PUBLISHING_BRANCHES: std::sync::Mutex<Vec<(u64, String, String)>> =
+    std::sync::Mutex::new(Vec::new());
+static NEXT_PUBLISHING_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// One registered publish of a branch; dropping it ends the hold.
+pub(crate) struct PublishingBranch {
+    id: u64,
+}
+
+impl Drop for PublishingBranch {
+    fn drop(&mut self) {
+        publishing_entries().retain(|(id, _, _)| *id != self.id);
+    }
+}
+
+fn publishing_entries() -> std::sync::MutexGuard<'static, Vec<(u64, String, String)>> {
+    PUBLISHING_BRANCHES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The repository identity, else the path as given.
+async fn publish_hold_key(repo_path: &str) -> String {
+    crate::git::repo::repo_identity(repo_path)
+        .await
+        .unwrap_or_else(|_| repo_path.to_string())
+}
+
+/// Registers a publish of `branch` until the returned guard drops.
+pub(crate) async fn hold_publishing_branch(repo_path: &str, branch: &str) -> PublishingBranch {
+    let key = publish_hold_key(repo_path).await;
+    let id = NEXT_PUBLISHING_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    publishing_entries().push((id, key, branch.to_string()));
+    PublishingBranch { id }
+}
+
+/// `AppError::Busy { holder: "a repository publish" }` while a publish of this repository
+/// is pushing `name`, compared ignoring case.
+pub(crate) async fn refuse_while_publishing(repo_path: &str, name: &str) -> AppResult<()> {
+    let idle = publishing_entries().is_empty();
+    if idle {
+        return Ok(());
+    }
+    let key = publish_hold_key(repo_path).await;
+    let held = publishing_entries()
+        .iter()
+        .any(|(_, k, branch)| *k == key && eq_ignoring_case(branch, name));
+    if held {
+        return Err(AppError::Busy {
+            holder: PUBLISH_HOLDER.into(),
+        });
+    }
+    Ok(())
+}
+
+/// [`run_minting_write`]'s leftover-settings rule, under the held config-write mutex: a
+/// name whose branch ref exists is never touched, and a name with no local
+/// `branch.<name>` key writes nothing, so a mint with no leftovers gets no config write.
+/// The whole arm (a rename, or a create of a name not marked Keep local) removes the
+/// section, then unsets every listed key, which reaches a header in another letter case
+/// that the removal does not match. The marked arm (a create of a marked name) unsets
+/// every key but the mark, which is never removed.
+///
+/// The answer is the records gone, for [`restore_dropped_branch_settings`]: those the
+/// re-read no longer lists; when the re-read fails, every listed record after a section
+/// removal, else the records of the keys whose unset answered. An unset failure, and in
+/// the whole arm a failed re-read or a key listed again, is the `Err`: the records gone
+/// are put back as that put-back decides, and nothing is minted. A failed re-read does not
+/// fail the marked arm, so its mint runs, answering the records its unsets removed, which
+/// a refused mint puts back. A `--remove-section` that times out or fails to spawn is the
+/// `Err` with nothing it may have removed put back. A section removal or an unset that
+/// loses the config lock answers the busy-config refusal ([`config_lock_busy`]) for the
+/// rename or the create.
+///
+/// Known limit: when the re-read fails, the records gone are inferred, not read, and can
+/// be wrong two ways. After a section removal that answered, every listed record counts
+/// as gone; the removal answers for any lowercase `[branch "<name>"]` header, even one
+/// holding no record, so a record still present under an other-case header, its key's
+/// unset having failed or never run, is put back a second time when the put-back's own
+/// read of the section fails too. With no section removed (a lone other-case header, or
+/// the marked arm), they are the records of the keys whose unset answered; an unset that
+/// timed out or failed to spawn is not among them even if git had already written, so its
+/// record is not put back.
+async fn drop_leftover_branch_settings(
+    held: &ConfigWriteHeld,
+    repo_path: &str,
+    name: &str,
+    renaming: bool,
+) -> AppResult<Vec<(String, Option<String>)>> {
+    if exact_branch_tip(repo_path, name).await?.is_some() {
+        return Ok(Vec::new());
+    }
+    let listed = run_git(
+        Some(repo_path),
+        &["config", "--local", "--null", "--list"],
+        DEFAULT_TIMEOUT,
+    )
+    .await?;
+    let listed = listed.stdout_lossy();
+    let records = branch_section_records(&listed, name);
+    let keys = branch_section_keys(&listed, name);
+    if keys.is_empty() {
+        return Ok(Vec::new());
+    }
+    let whole = renaming || !branch_keep_local(repo_path, name).await?;
+    let busy_tail = if renaming {
+        "the branch wasn't renamed — try again."
+    } else {
+        "the branch wasn't created — try again."
+    };
+    // A write that lost the config lock answers the app's busy refusal, not git's lock line.
+    let failed = |out: &GitOutput| {
+        if is_config_lock_contention(&out.stderr) {
+            return config_lock_busy(busy_tail);
+        }
+        AppError::Git {
+            code: out.code,
+            stderr: out.full_failure_text(),
+        }
+    };
+    let mut removed = false;
+    if whole {
+        let section = format!("branch.{name}");
+        let args = ["config", "--remove-section", &section];
+        let out = run_git_config_write_held(held, repo_path, &args, DEFAULT_TIMEOUT).await?;
+        if out.code == 0 {
+            removed = true;
+        } else if !out.stderr.contains("no such section") {
+            // "no such section" leaves keys only under a header in another letter case,
+            // which the per-key unsets still reach.
+            return Err(failed(&out));
+        }
+    }
+    let mark = keep_local_key(name);
+    let mark_variable = mark.rsplit_once('.').map_or("", |(_, variable)| variable);
+    let keep = (!whole).then_some(mark_variable);
+    let (unset_keys, unset) = unset_section_keys(held, repo_path, &keys, keep, failed).await;
+    let left = section_records_now(repo_path, name).await;
+    let unset_records: Vec<_> = records
+        .iter()
+        .filter(|(key, _)| unset_keys.contains(key))
+        .cloned()
+        .collect();
+    let gone = match &left {
+        Ok(left) => records_gone(&records, left),
+        // The removal took the lowercase records of keys no unset reached, and a listing
+        // can't tell which header a record sat under.
+        Err(_) if removed => records.clone(),
+        Err(_) => unset_records,
+    };
+    let failure = match (unset, left) {
+        (Err(e), _) => Some(e),
+        (Ok(()), Err(e)) if whole => Some(e),
+        // A key listed again after its unset answered: another writer is at the config.
+        (Ok(()), Ok(left)) if whole && !left.is_empty() => Some(AppError::Busy {
+            holder: String::new(),
+        }),
+        _ => None,
+    };
+    let Some(failure) = failure else {
+        return Ok(gone);
+    };
+    if !gone.is_empty() {
+        restore_dropped_branch_settings(held, repo_path, name, &records, &gone).await;
+    }
+    Err(failure)
+}
+
+/// Unsets each of `keys` in the local config but the variable `keep` (matched in any
+/// case), stopping at the first failure. Answers the keys whose unset exited 0 or 5 (5:
+/// the key was already gone), in `keys` order, beside that failure or `Ok`; an unset that
+/// failed to spawn or timed out is a failure, and its key is not among them. Another exit
+/// is the error `failed` builds from its output.
+async fn unset_section_keys(
+    held: &ConfigWriteHeld,
+    repo_path: &str,
+    keys: &[String],
+    keep: Option<&str>,
+    failed: impl Fn(&GitOutput) -> AppError,
+) -> (Vec<String>, AppResult<()>) {
+    let mut unset = Vec::new();
+    for key in keys {
+        let variable = key.rsplit_once('.').map_or("", |(_, variable)| variable);
+        if keep.is_some_and(|keep| variable.eq_ignore_ascii_case(keep)) {
+            continue;
+        }
+        let args = ["config", "--local", "--unset-all", key.as_str()];
+        let ran = run_git_config_write_held(held, repo_path, &args, DEFAULT_TIMEOUT).await;
+        let out = match ran {
+            Ok(out) => out,
+            Err(e) => return (unset, Err(e)),
+        };
+        if out.code != 0 && out.code != 5 {
+            return (unset, Err(failed(&out)));
+        }
+        unset.push(key.clone());
+    }
+    (unset, Ok(()))
+}
+
+/// [`branch_section_records`] of a fresh `config --local --list` read.
+async fn section_records_now(
+    repo_path: &str,
+    name: &str,
+) -> AppResult<Vec<(String, Option<String>)>> {
+    #[cfg(test)]
+    if SECTION_REREAD_FAILS.try_with(|_| ()).is_ok() {
+        return Err(AppError::Command(SECTION_REREAD_FAILURE.into()));
+    }
+    let listed = run_git(
+        Some(repo_path),
+        &["config", "--local", "--null", "--list"],
+        DEFAULT_TIMEOUT,
+    )
+    .await?;
+    Ok(branch_section_records(&listed.stdout_lossy(), name))
+}
+
+/// The records of `before` that `after` no longer holds; a record listed twice counts
+/// twice.
+fn records_gone(
+    before: &[(String, Option<String>)],
+    after: &[(String, Option<String>)],
+) -> Vec<(String, Option<String>)> {
+    let mut kept = after.to_vec();
+    let mut gone = Vec::new();
+    for record in before {
+        match kept.iter().position(|left| left == record) {
+            Some(at) => {
+                kept.remove(at);
+            }
+            None => gone.push(record.clone()),
+        }
+    }
+    gone
+}
+
+/// Puts back the `branch.<name>` records a drop removed when its mint did not land (git
+/// refused it or never finished: a spawn error, a timeout) or the drop itself failed part
+/// way, under the same held mutex, while `name` still has no ref (a mint that left a ref
+/// there wrote its own section). Best-effort and logged: the failure is the answer.
+/// A value-less key comes back as `true`, the same boolean. Each record goes back with
+/// `config --add`, which writes it inside a header of the section still in the file,
+/// otherwise into a new section at the end of the local config. After the drop a header is
+/// left only where git kept it: a section the removal took is gone whole, git deletes any
+/// header (either letter case) the unsets emptied unless it holds a comment line, and in
+/// the marked arm the header holding the Keep local mark is never emptied, so its records
+/// go back inside it. A record that lands after an `[include]` which followed its original
+/// place is no longer overridden by it, whether in a new section at the end or in a kept
+/// header that sits after the include (measured on git 2.51.1 and 2.47.3).
+///
+/// Which records go back is decided per key from one fresh read of the section, taken
+/// before any put-back, against `before`, the section's records before the drop, values
+/// compared with their multiplicity ([`records_to_put_back`]). A key listing a value
+/// `before` did not hold has another writer's value and gets nothing, since `--add` lands
+/// after it and the old value would win. A key whose last listed value is its last value
+/// `before` keeps its effective value and gets nothing, since an add would replace it; the
+/// cost is that its other old values don't come back. Any other key gets back its dropped
+/// records in order, less any the read lists on top of the survivors the drop left (its
+/// records `before` less the dropped ones): no record still listed is added again, and the
+/// key's original last value goes back last. When that read fails, every record goes back.
+/// A write between the read and an `--add` is out of reach, since an outside git takes no
+/// app lock and `git config` has no add-if-absent.
+async fn restore_dropped_branch_settings(
+    held: &ConfigWriteHeld,
+    repo_path: &str,
+    name: &str,
+    before: &[(String, Option<String>)],
+    dropped: &[(String, Option<String>)],
+) {
+    if !matches!(exact_branch_tip(repo_path, name).await, Ok(None)) {
+        return;
+    }
+    let put_back = match section_records_now(repo_path, name).await {
+        Ok(now) => records_to_put_back(before, &now, dropped),
+        Err(_) => dropped.to_vec(),
+    };
+    for (key, value) in &put_back {
+        let value = value.as_deref().unwrap_or("true");
+        let args = ["config", "--local", "--add", key.as_str(), value];
+        let restored = run_git_config_write_held(held, repo_path, &args, DEFAULT_TIMEOUT).await;
+        if !restored.as_ref().is_ok_and(|out| out.code == 0) {
+            eprintln!("gitdesktop: couldn't restore {key} of a branch that wasn't minted");
+        }
+    }
+}
+
+/// The records of `dropped` that [`restore_dropped_branch_settings`]' rule adds back, in
+/// their order, from the section's records `before` the drop and `now`; a value-less
+/// record equals only another value-less one.
+fn records_to_put_back(
+    before: &[(String, Option<String>)],
+    now: &[(String, Option<String>)],
+    dropped: &[(String, Option<String>)],
+) -> Vec<(String, Option<String>)> {
+    let of = |records: &[(String, Option<String>)], key: &str| -> Vec<(String, Option<String>)> {
+        records.iter().filter(|(k, _)| k == key).cloned().collect()
+    };
+    // For each of `keys` that gets records back, the records `now` lists on top of the
+    // survivors the drop left (`before` less the dropped ones) that no dropped one matched
+    // yet: a survivor is already absent from `dropped`, so it must not strike a dropped one.
+    let (mut keys, mut unmatched): (Vec<&str>, Vec<_>) = (Vec::new(), Vec::new());
+    let mut skipped: Vec<&str> = Vec::new();
+    let mut add = Vec::new();
+    for record in dropped {
+        let key = record.0.as_str();
+        if skipped.contains(&key) {
+            continue;
+        }
+        let at = match keys.iter().position(|k| *k == key) {
+            Some(at) => at,
+            None => {
+                let (before, now) = (of(before, key), of(now, key));
+                let foreign = !records_gone(&now, &before).is_empty();
+                let intact = !now.is_empty() && now.last() == before.last();
+                if foreign || intact {
+                    skipped.push(key);
+                    continue;
+                }
+                let survivors = records_gone(&before, &of(dropped, key));
+                keys.push(key);
+                unmatched.push(records_gone(&now, &survivors));
+                keys.len() - 1
+            }
+        };
+        let listed: &mut Vec<_> = &mut unmatched[at];
+        match listed.iter().position(|left| left == record) {
+            Some(i) => {
+                listed.remove(i);
+            }
+            None => add.push(record.clone()),
+        }
+    }
+    add
+}
+
+/// The records of the `[branch "<name>"]` section in a `config --null --list` text, in
+/// order: a record is `<key>\n<value>`, or `<key>` alone for a value-less key. The key
+/// splits at its first dot (section, any case) and its last (variable); the subsection
+/// between may hold dots and must equal `name` exactly, as git compares it.
+fn branch_section_records(list_output: &str, name: &str) -> Vec<(String, Option<String>)> {
+    let mut records = Vec::new();
+    for record in list_output.split('\0') {
+        let (key, value) = match record.split_once('\n') {
+            Some((key, value)) => (key, Some(value)),
+            None => (record, None),
+        };
+        let Some((section, rest)) = key.split_once('.') else {
+            continue;
+        };
+        let Some((subsection, _)) = rest.rsplit_once('.') else {
+            continue;
+        };
+        if section.eq_ignore_ascii_case("branch") && subsection == name {
+            records.push((key.to_string(), value.map(str::to_string)));
+        }
+    }
+    records
+}
+
+/// [`branch_section_records`]' keys, each once.
+fn branch_section_keys(list_output: &str, name: &str) -> Vec<String> {
+    let mut keys: Vec<String> = Vec::new();
+    for (key, _) in branch_section_records(list_output, name) {
+        if !keys.contains(&key) {
+            keys.push(key);
+        }
+    }
+    keys
+}
+
 #[cfg(test)]
-mod tests {
+type TestHook = std::sync::Arc<
+    dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send + Sync,
+>;
+
+#[cfg(test)]
+tokio::task_local! {
+    /// Awaited inside [`run_minting_write`] after the leftover-settings cleanup, before git.
+    static MINT_CLEANUP_HOOK: TestHook;
+    /// Awaited in [`git_branches`] after its `for-each-ref` read, before any reflog spawn.
+    static LISTING_REFLOG_HOOK: TestHook;
+    /// Awaited in [`git_branches`] after its flag read, before the push-routing read.
+    static LISTING_ROUTING_HOOK: TestHook;
+    /// While set, [`section_records_now`] answers [`SECTION_REREAD_FAILURE`] without
+    /// running git, so the leftover-settings drop sees its re-read fail.
+    static SECTION_REREAD_FAILS: ();
+}
+
+/// The `AppError::Command` message of a re-read [`SECTION_REREAD_FAILS`] failed.
+#[cfg(test)]
+const SECTION_REREAD_FAILURE: &str = "test seam: the branch settings re-read failed";
+
+#[cfg(test)]
+async fn run_test_hook(hook: &'static tokio::task::LocalKey<TestHook>) {
+    if let Ok(wait) = hook.try_with(|hook| hook()) {
+        wait.await;
+    }
+}
+
+/// One branch's upstream, read from its exact `for-each-ref` line.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct BranchUpstream {
+    /// Through `parse_upstream_tracking`.
+    pub upstream: crate::git::remote::Upstream,
+    /// `%(upstream:remotename)`.
+    pub remote: String,
+    /// `[gone]` in `%(upstream:track)`.
+    pub gone: bool,
+    /// `%(upstream)`: the full tracking ref, empty when git maps none (a fetch refspec
+    /// that does not cover the upstream).
+    pub tracking_ref: String,
+}
+
+impl BranchUpstream {
+    /// The upstream's branch name when it is LIVE: a branch, on a named remote, not gone.
+    /// A bare `branch.<b>.merge = <x>` is branch `<x>`.
+    pub(crate) fn live_branch(&self) -> Option<&str> {
+        match &self.upstream {
+            crate::git::remote::Upstream::Branch(up)
+                if crate::git::remote::is_named_remote(&self.remote) && !self.gone =>
+            {
+                Some(up)
+            }
+            _ => None,
+        }
+    }
+}
+
+/// `Ok(None)`: `branch` fails `validate_branch_name` (no spawn), or has no exact line. A
+/// failed run is the `Err`.
+pub(crate) async fn read_branch_upstream(
+    repo_path: &str,
+    branch: &str,
+) -> AppResult<Option<BranchUpstream>> {
+    if validate_branch_name(branch).is_err() {
+        return Ok(None);
+    }
+    let full_ref = branch_full_ref(branch)?;
+    let format = format!(
+        "{}%00%(upstream)",
+        crate::git::remote::UPSTREAM_TRACKING_FORMAT
+    );
+    let out = run_git(
+        Some(repo_path),
+        &["for-each-ref", &format, &full_ref],
+        DEFAULT_TIMEOUT,
+    )
+    .await?;
+    Ok(parse_branch_upstream(&out.stdout_lossy(), &full_ref))
+}
+
+/// The first line's upstream when its refname is exactly `full_ref` (the pattern also
+/// lists `<branch>/…` children, which sort after it).
+fn parse_branch_upstream(stdout: &str, full_ref: &str) -> Option<BranchUpstream> {
+    let (upstream, remote, gone) = crate::git::remote::parse_upstream_tracking(stdout, full_ref)?;
+    let tracking_ref = stdout
+        .lines()
+        .next()
+        .and_then(|line| {
+            line.split('\0')
+                .nth(crate::git::remote::UPSTREAM_TRACKING_FIELDS)
+        })
+        .unwrap_or("")
+        .to_string();
+    Some(BranchUpstream {
+        upstream,
+        remote,
+        gone,
+        tracking_ref,
+    })
+}
+
+/// The target of the `ref: <target>\tHEAD` line of `ls-remote --symref` output: the first
+/// line starting `ref: ` must split at its tab into a non-empty target and exactly `HEAD`.
+pub(crate) fn parse_symref_head(stdout: &str) -> Option<String> {
+    let line = stdout.lines().find(|line| line.starts_with("ref: "))?;
+    let (target, name) = line.strip_prefix("ref: ")?.split_once('\t')?;
+    (!target.is_empty() && name == "HEAD").then(|| target.to_string())
+}
+
+/// Live `ls-remote --symref <remote> HEAD`: the remote's default as a full ref; `Ok(None)`
+/// when it printed no symref line. A spawn error, timeout or non-zero exit is the `Err`.
+pub(crate) async fn live_remote_default(
+    repo_path: &str,
+    remote: &str,
+) -> AppResult<Option<String>> {
+    validate_ref_name(remote)?;
+    if !crate::git::remote::is_named_remote(remote) {
+        return Err(AppError::InvalidArgument(format!(
+            "invalid remote: {remote}"
+        )));
+    }
+    let cred = crate::forge::credential_config_for_remote(repo_path, remote).await?;
+    let out = crate::git::remote::run_git_with_creds_once(
+        repo_path,
+        &cred,
+        &["ls-remote", "--symref", remote, "HEAD"],
+        REMOTE_READ_TIMEOUT,
+    )
+    .await?;
+    if out.code != 0 {
+        return Err(AppError::Git {
+            code: out.code,
+            stderr: out.full_failure_text(),
+        });
+    }
+    Ok(parse_symref_head(&out.stdout_lossy()))
+}
+
+/// How many refs one reflog read names.
+const REFLOG_BATCH: usize = 64;
+
+/// One spawn over at most [`REFLOG_BATCH`] full refs: each ref's subjects, newest first.
+/// `--no-show-signature` keeps `log.showSignature` from running gpg per entry; the trailing
+/// `--` keeps a tracked path spelled like a ref from failing the read. One missing ref fails
+/// the whole call.
+async fn read_reflog_subjects(
+    repo_path: &str,
+    full_refs: &[String],
+) -> AppResult<std::collections::HashMap<String, Vec<String>>> {
+    let mut args = vec![
+        "reflog",
+        "show",
+        "--no-show-signature",
+        "--format=%gD%x09%gs",
+    ];
+    args.extend(full_refs.iter().map(String::as_str));
+    args.push("--");
+    let out = run_git(Some(repo_path), &args, DEFAULT_TIMEOUT).await?;
+    Ok(parse_reflog_batch(&out.stdout_lossy()))
+}
+
+/// `<full ref>@{N}<TAB><subject>` lines into each ref's subjects, in line order; refs may
+/// arrive in any order. The selector's ref is the text before its last `@{`; a line without
+/// a tab or without `@{` is skipped.
+fn parse_reflog_batch(stdout: &str) -> std::collections::HashMap<String, Vec<String>> {
+    let mut map: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
+    for line in stdout.lines() {
+        let Some((selector, subject)) = line.split_once('\t') else {
+            continue;
+        };
+        let Some(at) = selector.rfind("@{") else {
+            continue;
+        };
+        map.entry(selector[..at].to_string())
+            .or_default()
+            .push(subject.to_string());
+    }
+    map
+}
+
+/// `branch`'s earlier names from its reflog subjects (newest first), most recent first.
+/// The walk stops at the first `branch: Created from` entry: a rename chain lies above its
+/// own creation. Only the whole `Branch: renamed refs/heads/<from> to refs/heads/<to>` form
+/// counts, with `<to>` equal to the current name ignoring case (a folding disk can store a
+/// folder-case variant).
+fn previous_branch_names(subjects: &[String], branch: &str) -> Vec<String> {
+    let mut current = branch.to_string();
+    let mut names = Vec::new();
+    for subject in subjects {
+        if subject.starts_with("branch: Created from") {
+            break;
+        }
+        let Some((from, to)) = subject
+            .strip_prefix("Branch: renamed refs/heads/")
+            .and_then(|rest| rest.split_once(" to refs/heads/"))
+        else {
+            continue;
+        };
+        if from.is_empty() || to.is_empty() || from.contains(' ') || to.contains(' ') {
+            continue;
+        }
+        if eq_ignoring_case(to, &current) {
+            names.push(from.to_string());
+            current = from.to_string();
+        }
+    }
+    names
+}
+
+/// A local branch that is a renamed copy of the remote branch it still tracks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RenamedCopy {
+    pub remote: String,
+    pub upstream_branch: String,
+    /// True when the local `refs/remotes/<remote>/HEAD` names a `refs/` ref that exists (the
+    /// predicate having answered, it does not name the upstream); false otherwise (absent,
+    /// dangling or outside `refs/`), so the remote's default is unmeasured.
+    pub default_measured: bool,
+}
+
+/// `Some` only when ALL hold: `branch`'s upstream is LIVE; that branch's name differs from
+/// `branch`; that name is, exactly, one of `branch`'s own previous names by its reflog; and
+/// the upstream is not measured as the remote's default branch. `None` in every other case
+/// (a name failing `validate_branch_name`, no upstream, gone, local `.`, same name, no
+/// reflog, a start-point branch of any kind). A failed read is that read's error. Not
+/// detected, each read as not a renamed copy: `git branch -c` copies (`Branch:
+/// copied …`), rename entries older than the reflog expiry (`gc.reflogExpire`, about 90
+/// days by default), and clients writing another subject form. The upstream is read first,
+/// so a variant spelling finds no exact line and never reads the reflog.
+pub(crate) async fn renamed_copy_of(
+    repo_path: &str,
+    branch: &str,
+) -> AppResult<Option<RenamedCopy>> {
+    if validate_branch_name(branch).is_err() {
+        return Ok(None);
+    }
+    let Some(line) = read_branch_upstream(repo_path, branch).await? else {
+        return Ok(None);
+    };
+    let Some(up) = line.live_branch() else {
+        return Ok(None);
+    };
+    if up == branch {
+        return Ok(None);
+    }
+    let target = crate::git::remote::remote_head_target(repo_path, &line.remote).await?;
+    if crate::git::remote::upstream_is_remote_default(target.as_deref(), &line.tracking_ref)
+        == Some(true)
+    {
+        return Ok(None);
+    }
+    let full_ref = branch_full_ref(branch)?;
+    let subjects = read_reflog_subjects(repo_path, std::slice::from_ref(&full_ref)).await?;
+    let subjects = subjects.get(&full_ref).map_or(&[][..], Vec::as_slice);
+    if !previous_branch_names(subjects, branch)
+        .iter()
+        .any(|name| name == up)
+    {
+        return Ok(None);
+    }
+    // `symbolic-ref` prints a dangling target with exit 0, so only a target that exists as
+    // that exact ref measures the default; a failed read leaves it unmeasured. Never
+    // `rev-parse`: it also resolves a branch or tag spelled like the target. Only a `refs/`
+    // target reaches the argv: a root ref (`FETCH_HEAD`) never measures, and a
+    // hand-written one can't be read as an option.
+    let default_measured = match target.filter(|t| t.starts_with("refs/")) {
+        Some(remote_head) => run_git_raw(
+            Some(repo_path),
+            &["show-ref", "--verify", "--quiet", &remote_head],
+            DEFAULT_TIMEOUT,
+        )
+        .await
+        .is_ok_and(|out| out.code == 0),
+        None => false,
+    };
+    Ok(Some(RenamedCopy {
+        remote: line.remote.clone(),
+        upstream_branch: up.to_string(),
+        default_measured,
+    }))
+}
+
+/// Create PR's gate: the renamed copy whose create of `head` into `base` is refused, or
+/// None. It refuses, with guidance, a renamed copy ([`renamed_copy_of`]: a reflog rename
+/// entry, an upstream under a different name) of an origin branch that is neither `base`
+/// nor origin's default; a branch that tracks its start point is never refused here (its
+/// reflog holds no rename entry). Every create
+/// push on every forge, and the MCP tool's, runs behind it. With no local
+/// `refs/remotes/origin/HEAD` the default is read live; that read's failure is the `Err`.
+pub(crate) async fn renamed_copy_refusing_create(
+    repo_path: &str,
+    head: &str,
+    base: &str,
+) -> AppResult<Option<RenamedCopy>> {
+    if validate_branch_name(head).is_err() {
+        return Ok(None);
+    }
+    let Some(copy) = renamed_copy_of(repo_path, head).await? else {
+        return Ok(None);
+    };
+    if copy.remote != "origin" || copy.upstream_branch == base {
+        return Ok(None);
+    }
+    if copy.default_measured {
+        return Ok(Some(copy));
+    }
+    match live_remote_default(repo_path, "origin").await? {
+        Some(target)
+            if target.strip_prefix("refs/heads/") == Some(copy.upstream_branch.as_str()) =>
+        {
+            Ok(None)
+        }
+        _ => Ok(Some(copy)),
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
     use super::branch_reset_to_upstream_within;
+    use super::git_delete_branch_within;
     use super::git_delete_remote_branch_core;
     use super::update_holder_refusal;
     use super::{archive_config_busy, set_branch_archived_core};
@@ -2983,21 +6757,1492 @@ mod tests {
         branch_tip_sha, current_branch_name, is_session_holder, name_paths, update_in_holder,
         worktree_holding_branch, HolderMerge, UpdateBranchOutcome,
     };
+    use super::{deleted_branch_upstream, exact_branch_tip, exact_ref_field, upstream_display};
     use super::{
         is_unknown_format_atom, push_destination, read_refs_with_fallback,
-        read_refs_with_push_destination,
+        read_refs_with_push_destination, PUSH_DESTINATION_ATOMS, UPSTREAM_ATOM_INDEX,
     };
+    use super::{DeleteBranchOutcome, DeletePhase, DeletePhaseHook, DELETE_PHASE_HOOK};
     use super::{RenamePhase, RenamePhaseHook, RENAME_PHASE_HOOK};
+    use super::{UnpushedBasis, UnpushedCount};
     use crate::error::AppError;
     use crate::git::runner::LOCK_WAIT_TIMEOUT;
     use crate::git::runner::{
         acquire_repo_lock, hold_config_lock, release_config_lock_before_attempt, run_git,
-        run_git_raw, CONFIG_WRITE_ATTEMPT_HOOK, DEFAULT_TIMEOUT,
+        run_git_raw, CONFIG_WRITE_ATTEMPT_HOOK, CONFIG_WRITE_LOCK_EVENTS, GIT_SPAWN_LOG,
+        TEST_GIT_HANG_GUARD,
     };
     use crate::state::AppState;
     use std::collections::HashSet;
     use std::sync::Arc;
     use std::time::Duration;
+
+    async fn git_ok(repo: &str, args: &[&str]) -> bool {
+        run_git_raw(Some(repo), args, TEST_GIT_HANG_GUARD)
+            .await
+            .unwrap()
+            .code
+            == 0
+    }
+
+    fn is_publish_busy<T: std::fmt::Debug>(result: Result<T, AppError>) -> bool {
+        matches!(result, Err(AppError::Busy { holder }) if holder == "a repository publish")
+    }
+
+    /// While a publish holds `feat`, every route that would rename, delete or archive it
+    /// refuses with `Busy` and changes nothing; unarchive, another branch and the hold's
+    /// end pass.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn a_publish_hold_refuses_delete_rename_and_archive_of_its_branch() {
+        use super::{delete_branch_ref_at, hold_publishing_branch};
+        let _serialized = crate::local_prs::tests::store_dir_lock();
+        let store_dir = tempfile::tempdir().unwrap();
+        let _override = crate::local_prs::tests::StoreDirOverride::set(store_dir.path());
+        let (g, repo, feat, _head) = delete_fixture("publish-hold").await;
+        let wt = g.path().join("hold-wt").to_string_lossy().into_owned();
+        run(&repo, &["worktree", "add", "-q", "--detach", &wt, "HEAD"]).await;
+        run(&repo, &["branch", "other"]).await;
+        let state = AppState::default();
+        let section = branch_section(&repo, "feat").await;
+        {
+            let _hold = hold_publishing_branch(&repo, "feat").await;
+            assert!(is_publish_busy(delete(&state, &repo, "feat", None).await));
+            assert!(is_publish_busy(
+                delete_branch_ref_at(&state, &wt, "feat", &feat).await
+            ));
+            let renamed =
+                git_rename_branch_core(&state, repo.clone(), "feat".into(), "renamed".into()).await;
+            assert!(is_publish_busy(renamed));
+            assert!(is_publish_busy(
+                set_branch_archived_core(&repo, "feat", true).await
+            ));
+            assert!(is_publish_busy(
+                set_branch_archived_core(&repo, "FEAT", true).await
+            ));
+            set_branch_archived_core(&repo, "feat", false)
+                .await
+                .unwrap();
+            set_branch_archived_core(&repo, "other", true)
+                .await
+                .unwrap();
+            assert_eq!(
+                full_ref_tip(&repo, "refs/heads/feat").await,
+                Some(feat.clone())
+            );
+            assert_eq!(branch_section(&repo, "feat").await, section);
+            assert!(!branch_exists(&repo, "renamed").await);
+        }
+        set_branch_archived_core(&repo, "feat", true).await.unwrap();
+        set_branch_archived_core(&repo, "feat", false)
+            .await
+            .unwrap();
+        git_rename_branch_core(&state, repo.clone(), "feat".into(), "renamed".into())
+            .await
+            .unwrap();
+        delete(&state, &repo, "renamed", None).await.unwrap();
+    }
+
+    /// A rename onto a name whose leftover section says `remote = stale` and Keep local
+    /// false keeps exactly the renamed branch's own settings.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn a_rename_drops_the_leftover_section_of_its_new_name() {
+        let _serialized = crate::local_prs::tests::store_dir_lock();
+        let store_dir = tempfile::tempdir().unwrap();
+        let _override = crate::local_prs::tests::StoreDirOverride::set(store_dir.path());
+        let (_g, _base, repo) = keep_local_repo("orphan-rename").await;
+        run(&repo, &["branch", "old"]).await;
+        run(&repo, &["config", "branch.old.remote", "origin"]).await;
+        run(&repo, &["config", "branch.old.merge", "refs/heads/old"]).await;
+        super::set_branch_keep_local_core(&repo, "old", true)
+            .await
+            .unwrap();
+        append_config(
+            &repo,
+            "[branch \"new\"]\n\tremote = stale\n\tgitdesktopLocalOnly = false\n\tleftover = kept\n",
+        );
+        git_rename_branch_core(
+            &AppState::default(),
+            repo.clone(),
+            "old".into(),
+            "new".into(),
+        )
+        .await
+        .unwrap();
+        let remotes = run_git_raw(
+            Some(&repo),
+            &["config", "--get-all", "branch.new.remote"],
+            TEST_GIT_HANG_GUARD,
+        )
+        .await
+        .unwrap()
+        .stdout_lossy();
+        assert_eq!(remotes, "origin\n");
+        assert!(super::branch_keep_local(&repo, "new").await.unwrap());
+        assert!(!git_ok(&repo, &["config", "--get", "branch.new.leftover"]).await);
+    }
+
+    async fn create_no_track(repo: &str, name: &str, start: Option<&str>) -> Result<(), AppError> {
+        git_create_branch_core(
+            &AppState::default(),
+            repo.to_string(),
+            name.to_string(),
+            false,
+            start.map(str::to_string),
+            true,
+        )
+        .await
+    }
+
+    /// A refused rename puts back the destination's leftover section it dropped, a Keep
+    /// local mark included: git ran with the source gone, so the new name has no ref.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_refused_rename_restores_the_dropped_leftover_settings() {
+        use super::{TestHook, MINT_CLEANUP_HOOK};
+        let _serialized = crate::local_prs::tests::store_dir_lock();
+        let store = tempfile::tempdir().unwrap();
+        let _override = crate::local_prs::tests::StoreDirOverride::set(store.path());
+        let (_g, _base, repo) = keep_local_repo("orphan-rename-refused").await;
+        run(&repo, &["branch", "src"]).await;
+        append_config(
+            &repo,
+            "[branch \"dst\"]\n\tremote = stale\n\tgitdesktopLocalOnly = true\n",
+        );
+        let hook: TestHook = {
+            let repo = repo.clone();
+            Arc::new(move || {
+                let repo = repo.clone();
+                Box::pin(async move {
+                    run(&repo, &["update-ref", "-d", "refs/heads/src"]).await;
+                })
+            })
+        };
+        let state = AppState::default();
+        let rename =
+            super::git_rename_branch_core(&state, repo.clone(), "src".into(), "dst".into());
+        let renamed = MINT_CLEANUP_HOOK.scope(hook.clone(), rename).await;
+        assert!(renamed.is_err(), "git refused the rename");
+        assert!(!branch_exists(&repo, "dst").await);
+        let section = branch_section(&repo, "dst").await;
+        assert!(section.contains("branch.dst.remote stale"), "{section}");
+        assert!(
+            section.contains("branch.dst.gitdesktoplocalonly true"),
+            "{section}"
+        );
+
+        // A hand-capitalised header is no section `--remove-section` finds, so its keys
+        // are unset one by one, and the refused rename puts each back once.
+        run(&repo, &["branch", "src"]).await;
+        append_config(&repo, "[Branch \"dup\"]\n\tremote = stale\n");
+        let rename =
+            super::git_rename_branch_core(&state, repo.clone(), "src".into(), "dup".into());
+        let renamed = MINT_CLEANUP_HOOK.scope(hook.clone(), rename).await;
+        assert!(renamed.is_err(), "git refused the rename onto dup");
+        assert_eq!(
+            run(&repo, &["config", "--get-all", "branch.dup.remote"])
+                .await
+                .trim(),
+            "stale"
+        );
+
+        // With both headers the section removal takes the lowercase record and the per-key
+        // unset the capitalised one; each comes back once.
+        run(&repo, &["branch", "src"]).await;
+        append_config(
+            &repo,
+            "[branch \"two\"]\n\tremote = a\n[Branch \"two\"]\n\tremote = b\n",
+        );
+        let rename =
+            super::git_rename_branch_core(&state, repo.clone(), "src".into(), "two".into());
+        let renamed = MINT_CLEANUP_HOOK.scope(hook, rename).await;
+        assert!(renamed.is_err(), "git refused the rename onto two");
+        let remotes = run(&repo, &["config", "--get-all", "branch.two.remote"]).await;
+        let mut remotes: Vec<&str> = remotes.lines().collect();
+        remotes.sort_unstable();
+        assert_eq!(remotes, ["a", "b"]);
+    }
+
+    /// A rename whose git never ran (its spawn failed) also puts back the destination's
+    /// dropped leftover section, and answers that spawn's own error.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_rename_that_never_ran_restores_the_dropped_leftover_settings() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        let _serialized = crate::local_prs::tests::store_dir_lock();
+        let store = tempfile::tempdir().unwrap();
+        let _override = crate::local_prs::tests::StoreDirOverride::set(store.path());
+        let (_g, _base, repo) = keep_local_repo("orphan-rename-unspawned").await;
+        run(&repo, &["branch", "src"]).await;
+        append_config(
+            &repo,
+            "[branch \"dst\"]\n\tremote = stale\n\tgitdesktopLocalOnly = true\n",
+        );
+        // The rename's spawn finds the repository moved away; the next spawn moves it back.
+        let away = format!("{repo}-away");
+        let steps = Arc::new(AtomicUsize::new(0));
+        let log = {
+            let (repo, away, steps) = (repo.clone(), away.clone(), steps.clone());
+            Arc::new(move |args: &[&str]| match steps.load(SeqCst) {
+                0 if args.first() == Some(&"branch") && args.contains(&"--") => {
+                    move_dir(&repo, &away);
+                    steps.store(1, SeqCst);
+                }
+                1 => {
+                    move_dir(&away, &repo);
+                    steps.store(2, SeqCst);
+                }
+                _ => {}
+            })
+        };
+        let state = AppState::default();
+        let rename =
+            super::git_rename_branch_core(&state, repo.clone(), "src".into(), "dst".into());
+        let renamed = GIT_SPAWN_LOG.scope(log, rename).await;
+        assert_eq!(steps.load(SeqCst), 2, "fixture: away and back: {renamed:?}");
+        assert!(
+            matches!(
+                renamed,
+                Err(crate::error::AppError::Io(_) | crate::error::AppError::GitNotFound)
+            ),
+            "{renamed:?}"
+        );
+        assert!(branch_exists(&repo, "src").await);
+        assert!(!branch_exists(&repo, "dst").await);
+        let section = branch_section(&repo, "dst").await;
+        assert!(section.contains("branch.dst.remote stale"), "{section}");
+        assert!(
+            section.contains("branch.dst.gitdesktoplocalonly true"),
+            "{section}"
+        );
+    }
+
+    /// Moves a folder, retrying while Windows still holds a handle in it (a scanner, say).
+    /// A spawn whose working directory was moved away fails before git runs.
+    fn move_dir(from: &str, to: &str) {
+        for _ in 0..100 {
+            if std::fs::rename(from, to).is_ok() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        panic!("couldn't move {from} to {to}");
+    }
+
+    /// A publish of the branch that starts while a rename waits for its locks refuses the
+    /// rename inside its hold.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_publish_during_a_renames_waits_refuses_it() {
+        use super::{RenamePhase, RenamePhaseHook, RENAME_PHASE_HOOK};
+        let _serialized = crate::local_prs::tests::store_dir_lock();
+        let store = tempfile::tempdir().unwrap();
+        let _override = crate::local_prs::tests::StoreDirOverride::set(store.path());
+        let (_g, _base, repo) = keep_local_repo("rename-publish-late").await;
+        run(&repo, &["branch", "src"]).await;
+        let held = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let hook: RenamePhaseHook = {
+            let (repo, held) = (repo.clone(), held.clone());
+            Arc::new(move |phase| {
+                let (repo, held) = (repo.clone(), held.clone());
+                Box::pin(async move {
+                    if phase == RenamePhase::BeforeGit {
+                        let hold = super::hold_publishing_branch(&repo, "src").await;
+                        held.lock().unwrap().push(hold);
+                    }
+                })
+            })
+        };
+        let state = AppState::default();
+        let rename =
+            super::git_rename_branch_core(&state, repo.clone(), "src".into(), "dst".into());
+        let renamed = RENAME_PHASE_HOOK.scope(hook, rename).await;
+        assert!(
+            matches!(&renamed, Err(crate::error::AppError::Busy { holder }) if holder == super::PUBLISH_HOLDER),
+            "the rename ran under a publish"
+        );
+        held.lock().unwrap().clear();
+        assert!(branch_exists(&repo, "src").await);
+        assert!(!branch_exists(&repo, "dst").await);
+    }
+
+    /// A publish of the branch that starts before the delete's mutex refuses the delete.
+    #[tokio::test]
+    async fn a_publish_before_a_deletes_guards_refuses_it() {
+        use super::{DeletePhase, DeletePhaseHook, DELETE_PHASE_HOOK};
+        let (_g, _base, repo) = keep_local_repo("delete-publish-late").await;
+        run(&repo, &["branch", "victim"]).await;
+        let tip = full_ref_tip(&repo, "refs/heads/victim").await.unwrap();
+        let held = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let hook: DeletePhaseHook = {
+            let (repo, held) = (repo.clone(), held.clone());
+            Arc::new(move |phase| {
+                let (repo, held) = (repo.clone(), held.clone());
+                Box::pin(async move {
+                    if phase == DeletePhase::BeforeGuards {
+                        let hold = super::hold_publishing_branch(&repo, "victim").await;
+                        held.lock().unwrap().push(hold);
+                    }
+                })
+            })
+        };
+        let state = AppState::default();
+        let delete = super::delete_branch_ref_at(&state, &repo, "victim", &tip);
+        let deleted = DELETE_PHASE_HOOK.scope(hook, delete).await;
+        assert!(
+            matches!(&deleted, Err(crate::error::AppError::Busy { .. })),
+            "the delete ran under a publish"
+        );
+        held.lock().unwrap().clear();
+        assert!(branch_exists(&repo, "victim").await);
+    }
+
+    /// A branch literally named `@` is its own stored spelling, so the publishing refusal
+    /// every push runs passes it, and still reads its Keep local mark.
+    #[tokio::test]
+    async fn a_branch_named_at_passes_the_publishing_refusal() {
+        let (_g, _base, repo) = keep_local_repo("at-spelling").await;
+        run(&repo, &["update-ref", "refs/heads/@", "HEAD"]).await;
+        assert_eq!(
+            super::stored_branch_spelling(&repo, "@").await.unwrap(),
+            "@"
+        );
+        crate::git::remote::refuse_publishing_branch(&repo, "@")
+            .await
+            .unwrap();
+        run(&repo, &["config", "branch.@.gitdesktopLocalOnly", "true"]).await;
+        assert!(matches!(
+            crate::git::remote::refuse_publishing_branch(&repo, "@").await,
+            Err(crate::error::AppError::BranchKeptLocal { .. })
+        ));
+    }
+
+    /// A create drops a leftover section; with a true mark in it, the mark stays and the
+    /// other keys are already gone when git runs (read from the cleanup hook).
+    #[tokio::test]
+    async fn a_create_drops_leftover_settings_and_keeps_a_true_mark() {
+        use super::{TestHook, MINT_CLEANUP_HOOK};
+        let (_g, _base, repo) = keep_local_repo("orphan-create").await;
+        append_config(
+            &repo,
+            "[branch \"x\"]\n\tremote = stale\n\tmerge = refs/heads/gone\n\tgitdesktopArchived = true\n",
+        );
+        create_no_track(&repo, "x", None).await.unwrap();
+        assert_eq!(branch_section(&repo, "x").await, "");
+        append_config(
+            &repo,
+            "[branch \"y\"]\n\tremote = stale\n\tmerge = refs/heads/gone\n\tgitdesktopArchived = true\n\tgitdesktopLocalOnly = true\n",
+        );
+        let seen = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let hook: TestHook = {
+            let (repo, seen) = (repo.clone(), seen.clone());
+            Arc::new(move || {
+                let (repo, seen) = (repo.clone(), seen.clone());
+                Box::pin(async move {
+                    assert!(super::branch_keep_local(&repo, "y").await.unwrap());
+                    assert!(!branch_exists(&repo, "y").await, "the hook runs before git");
+                    for key in ["remote", "merge", "gitdesktopArchived"] {
+                        let key = format!("branch.y.{key}");
+                        assert!(!git_ok(&repo, &["config", "--get", &key]).await, "{key}");
+                    }
+                    seen.store(true, std::sync::atomic::Ordering::SeqCst);
+                })
+            })
+        };
+        MINT_CLEANUP_HOOK
+            .scope(hook, create_no_track(&repo, "y", None))
+            .await
+            .unwrap();
+        assert!(seen.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(branch_exists(&repo, "y").await);
+        assert!(super::branch_keep_local(&repo, "y").await.unwrap());
+        let section = branch_section(&repo, "y").await;
+        assert_eq!(
+            section.trim(),
+            "branch.y.gitdesktoplocalonly true",
+            "{section}"
+        );
+        // Restore's contract: a mark set before the create survives it, and a failed
+        // create leaves the mark in place.
+        super::set_branch_keep_local_core(&repo, "z", true)
+            .await
+            .unwrap();
+        create_no_track(&repo, "z", None).await.unwrap();
+        assert!(super::branch_keep_local(&repo, "z").await.unwrap());
+        super::set_branch_keep_local_core(&repo, "w", true)
+            .await
+            .unwrap();
+        assert!(create_no_track(&repo, "w", Some("no-such-start"))
+            .await
+            .is_err());
+        assert!(!branch_exists(&repo, "w").await);
+        assert!(super::branch_keep_local(&repo, "w").await.unwrap());
+        // An existing ref is never touched, and an other-case section survives.
+        run(&repo, &["branch", "exist"]).await;
+        run(&repo, &["config", "branch.exist.remote", "keep"]).await;
+        assert!(create_no_track(&repo, "exist", None).await.is_err());
+        assert_eq!(
+            run(&repo, &["config", "--get", "branch.exist.remote"]).await,
+            "keep\n"
+        );
+        append_config(&repo, "[branch \"Q\"]\n\tremote = other\n");
+        create_no_track(&repo, "q", None).await.unwrap();
+        assert_eq!(
+            run(&repo, &["config", "--get", "branch.Q.remote"]).await,
+            "other\n"
+        );
+    }
+
+    /// A create git refuses (its start point doesn't exist) puts back what its drop
+    /// removed: a whole section, or a marked section's other keys beside the one mark.
+    #[tokio::test]
+    async fn a_refused_create_restores_the_dropped_leftover_settings() {
+        let (_g, _base, repo) = keep_local_repo("orphan-create-refused").await;
+        append_config(
+            &repo,
+            "[branch \"x\"]\n\tremote = stale\n\tmerge = refs/heads/gone\n",
+        );
+        let before = branch_section(&repo, "x").await;
+        assert!(create_no_track(&repo, "x", Some("no-such-start"))
+            .await
+            .is_err());
+        assert!(!branch_exists(&repo, "x").await);
+        assert_eq!(branch_section(&repo, "x").await, before);
+        let tracked = git_create_branch_core(
+            &AppState::default(),
+            repo.clone(),
+            "x".into(),
+            false,
+            Some("no-such-start".into()),
+            false,
+        )
+        .await;
+        assert!(tracked.is_err());
+        assert_eq!(branch_section(&repo, "x").await, before);
+        append_config(
+            &repo,
+            "[branch \"m\"]\n\tremote = stale\n\tgitdesktopLocalOnly = true\n",
+        );
+        let sorted = |text: String| {
+            let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+            lines.sort_unstable();
+            lines
+        };
+        let before = sorted(branch_section(&repo, "m").await);
+        assert!(create_no_track(&repo, "m", Some("no-such-start"))
+            .await
+            .is_err());
+        assert_eq!(sorted(branch_section(&repo, "m").await), before);
+    }
+
+    /// A hand-capitalised `[Branch "<name>"]` header is no section `--remove-section`
+    /// matches, so a rename or create onto the name unsets its keys one by one, alone or
+    /// after removing a lowercase `[branch "<name>"]` beside it, and the minted branch
+    /// keeps only its own settings.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn a_mint_unsets_a_capitalised_leftover_section() {
+        let _serialized = crate::local_prs::tests::store_dir_lock();
+        let store_dir = tempfile::tempdir().unwrap();
+        let _override = crate::local_prs::tests::StoreDirOverride::set(store_dir.path());
+        let (_g, _base, repo) = keep_local_repo("orphan-capitalised").await;
+        run(&repo, &["branch", "old"]).await;
+        run(&repo, &["config", "branch.old.remote", "origin"]).await;
+        append_config(
+            &repo,
+            "[Branch \"dup\"]\n\tremote = stale\n\tpushRemote = fork\n",
+        );
+        git_rename_branch_core(
+            &AppState::default(),
+            repo.clone(),
+            "old".into(),
+            "dup".into(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            run(&repo, &["config", "--get-all", "branch.dup.remote"]).await,
+            "origin\n"
+        );
+        assert!(!git_ok(&repo, &["config", "--get", "branch.dup.pushRemote"]).await);
+        append_config(&repo, "[Branch \"c\"]\n\tremote = stale\n");
+        create_no_track(&repo, "c", None).await.unwrap();
+        assert_eq!(branch_section(&repo, "c").await, "");
+
+        run(&repo, &["branch", "src2"]).await;
+        run(&repo, &["config", "branch.src2.remote", "origin"]).await;
+        append_config(
+            &repo,
+            "[branch \"both\"]\n\tremote = stale\n[Branch \"both\"]\n\tremote = b\n\tpushRemote = fork\n\tmerge = refs/heads/old\n",
+        );
+        git_rename_branch_core(
+            &AppState::default(),
+            repo.clone(),
+            "src2".into(),
+            "both".into(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            run(&repo, &["config", "--get-all", "branch.both.remote"]).await,
+            "origin\n"
+        );
+        assert!(!git_ok(&repo, &["config", "--get", "branch.both.pushRemote"]).await);
+        assert!(!git_ok(&repo, &["config", "--get", "branch.both.merge"]).await);
+        append_config(
+            &repo,
+            "[branch \"pair\"]\n\tremote = stale\n[Branch \"pair\"]\n\tremote = b\n\tpushRemote = fork\n",
+        );
+        create_no_track(&repo, "pair", None).await.unwrap();
+        assert_eq!(branch_section(&repo, "pair").await, "");
+    }
+
+    /// When the re-read after the cleanup fails, a create stops before git with the
+    /// leftover settings put back, each record once, whichever header it sat under.
+    #[tokio::test]
+    async fn a_create_whose_reread_fails_keeps_the_leftover_settings() {
+        use super::{SECTION_REREAD_FAILS, SECTION_REREAD_FAILURE};
+        let (_g, _base, repo) = keep_local_repo("orphan-reread-fails").await;
+        append_config(
+            &repo,
+            "[branch \"dst\"]\n\tremote = stale\n\tmerge = refs/heads/gone\n",
+        );
+        let before = branch_section(&repo, "dst").await;
+        let created = SECTION_REREAD_FAILS
+            .scope((), create_no_track(&repo, "dst", None))
+            .await;
+        assert!(!branch_exists(&repo, "dst").await, "{created:?}");
+        assert!(
+            matches!(&created, Err(AppError::Command(m)) if m == SECTION_REREAD_FAILURE),
+            "{created:?}"
+        );
+        assert_eq!(branch_section(&repo, "dst").await, before);
+
+        append_config(
+            &repo,
+            "[branch \"both\"]\n\tremote = a\n[Branch \"both\"]\n\tremote = b\n",
+        );
+        let created = SECTION_REREAD_FAILS
+            .scope((), create_no_track(&repo, "both", None))
+            .await;
+        assert!(!branch_exists(&repo, "both").await, "{created:?}");
+        assert!(
+            matches!(&created, Err(AppError::Command(m)) if m == SECTION_REREAD_FAILURE),
+            "{created:?}"
+        );
+        let remotes = run(&repo, &["config", "--get-all", "branch.both.remote"]).await;
+        let mut remotes: Vec<&str> = remotes.lines().collect();
+        remotes.sort_unstable();
+        assert_eq!(remotes, ["a", "b"]);
+    }
+
+    /// Runs `run` under a [`GIT_SPAWN_LOG`] hook that holds `.git/config.lock` from the
+    /// spawn of `config --local --unset-all <key>` until the first `config --local --add`,
+    /// so that unset and its retry fail and the put-back writes; every argv goes to `seen`.
+    async fn hold_config_lock_from_unset<T>(
+        repo: &str,
+        key: &str,
+        seen: Arc<std::sync::Mutex<Vec<String>>>,
+        run: impl std::future::Future<Output = T>,
+    ) -> T {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        let step = Arc::new(AtomicUsize::new(0));
+        let (repo, key) = (repo.to_string(), key.to_string());
+        let hook = Arc::new(move |args: &[&str]| {
+            seen.lock().unwrap().push(args.join(" "));
+            let unset = ["config", "--local", "--unset-all", key.as_str()];
+            if step.load(SeqCst) == 0 && args == unset {
+                hold_config_lock(&repo);
+                step.store(1, SeqCst);
+            } else if step.load(SeqCst) == 1 && args.starts_with(&["config", "--local", "--add"]) {
+                let lock = std::path::Path::new(&repo).join(".git").join("config.lock");
+                std::fs::remove_file(lock).expect("the held config.lock");
+                step.store(2, SeqCst);
+            }
+        });
+        GIT_SPAWN_LOG.scope(hook, run).await
+    }
+
+    /// A marked create whose unsets stop part way, with its re-read failing too, puts
+    /// back the records those unsets removed beside the mark they never touch.
+    #[tokio::test]
+    async fn a_part_way_marked_leftover_unset_with_a_failed_reread_restores_it() {
+        use super::SECTION_REREAD_FAILS;
+        let (_g, _base, repo) = keep_local_repo("orphan-marked-part-way").await;
+        append_config(
+            &repo,
+            "[branch \"m\"]\n\tremote = stale\n\tmerge = refs/heads/gone\n\tgitdesktopLocalOnly = true\n",
+        );
+        let sorted = |text: String| {
+            let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+            lines.sort_unstable();
+            lines
+        };
+        let before = sorted(branch_section(&repo, "m").await);
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let create = SECTION_REREAD_FAILS.scope((), create_no_track(&repo, "m", None));
+        let created =
+            hold_config_lock_from_unset(&repo, "branch.m.merge", seen.clone(), create).await;
+        assert!(
+            matches!(&created, Err(AppError::Command(m)) if m == BUSY_CREATE),
+            "{created:?}"
+        );
+        assert!(!branch_exists(&repo, "m").await);
+        assert_eq!(sorted(branch_section(&repo, "m").await), before);
+        assert!(super::branch_keep_local(&repo, "m").await.unwrap());
+        let seen = seen.lock().unwrap().clone();
+        let lists = seen.iter().filter(|argv| *argv == LOCAL_LIST).count();
+        assert_eq!(lists, 1, "the seam answered the re-read: {seen:#?}");
+        let at = |argv: &str| seen.iter().position(|seen| seen == argv);
+        let remote_unset = at("config --local --unset-all branch.m.remote");
+        let merge_unset = "config --local --unset-all branch.m.merge";
+        assert!(
+            remote_unset.is_some() && remote_unset < at(merge_unset),
+            "{seen:#?}"
+        );
+        let merge_unsets = seen.iter().filter(|argv| *argv == merge_unset).count();
+        assert_eq!(merge_unsets, 2, "{seen:#?}");
+        let added = seen
+            .iter()
+            .any(|argv| argv.starts_with("config --local --add "));
+        assert!(added, "{seen:#?}");
+    }
+
+    /// An unmarked create whose unsets stop part way after its section removal, with its
+    /// re-read failing too, puts back every record the removal and the unsets took.
+    #[tokio::test]
+    async fn a_part_way_leftover_unset_after_a_section_removal_restores_every_record() {
+        use super::SECTION_REREAD_FAILS;
+        let (_g, _base, repo) = keep_local_repo("orphan-removed-part-way").await;
+        append_config(
+            &repo,
+            "[branch \"u\"]\n\tremote = stale\n\tmerge = refs/heads/gone\n",
+        );
+        let before = branch_section(&repo, "u").await;
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let create = SECTION_REREAD_FAILS.scope((), create_no_track(&repo, "u", None));
+        let created =
+            hold_config_lock_from_unset(&repo, "branch.u.merge", seen.clone(), create).await;
+        assert!(
+            matches!(&created, Err(AppError::Command(m)) if m == BUSY_CREATE),
+            "{created:?}"
+        );
+        assert!(!branch_exists(&repo, "u").await);
+        assert_eq!(branch_section(&repo, "u").await, before);
+        let seen = seen.lock().unwrap().clone();
+        let lists = seen.iter().filter(|argv| *argv == LOCAL_LIST).count();
+        assert_eq!(lists, 1, "the seam answered the re-read: {seen:#?}");
+        let at = |argv: &str| seen.iter().position(|seen| seen == argv);
+        let removal = at("config --remove-section branch.u");
+        let remote_unset = at("config --local --unset-all branch.u.remote");
+        let merge_unset = "config --local --unset-all branch.u.merge";
+        assert!(
+            removal.is_some() && removal < remote_unset && remote_unset < at(merge_unset),
+            "{seen:#?}"
+        );
+        let merge_unsets = seen.iter().filter(|argv| *argv == merge_unset).count();
+        assert_eq!(merge_unsets, 2, "{seen:#?}");
+    }
+
+    /// The drop's listing argv, which the re-read spawns too.
+    const LOCAL_LIST: &str = "config --local --null --list";
+    const BUSY_CREATE: &str = "Another Git process was saving this repository's settings, so the branch wasn't created — try again.";
+
+    /// A key the re-read lists again after its unset answered stops a create as busy, and
+    /// the put-back leaves the newer value alone rather than adding the old one after it.
+    #[tokio::test]
+    async fn a_key_listed_again_after_the_unsets_stops_the_create_as_busy() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        let (_g, _base, repo) = keep_local_repo("orphan-listed-again").await;
+        append_config(&repo, "[branch \"l\"]\n\tremote = stale\n");
+        let lists = Arc::new(AtomicUsize::new(0));
+        let hook = {
+            let (repo, lists) = (repo.clone(), lists.clone());
+            Arc::new(move |args: &[&str]| {
+                let list = ["config", "--local", "--null", "--list"];
+                if args == list && lists.fetch_add(1, SeqCst) == 1 {
+                    append_config(&repo, "[branch \"l\"]\n\tremote = late\n");
+                }
+            })
+        };
+        let created = GIT_SPAWN_LOG
+            .scope(hook, create_no_track(&repo, "l", None))
+            .await;
+        // The drop's listing, its re-read and the put-back's read.
+        assert_eq!(lists.load(SeqCst), 3, "{created:?}");
+        assert!(matches!(created, Err(AppError::Busy { .. })), "{created:?}");
+        assert!(!branch_exists(&repo, "l").await);
+        assert_eq!(
+            run(&repo, &["config", "--get-all", "branch.l.remote"]).await,
+            "late\n"
+        );
+        assert_eq!(
+            run(&repo, &["config", "--get", "branch.l.remote"]).await,
+            "late\n"
+        );
+    }
+
+    /// A value written between a refused create's drop and its put-back stays the only
+    /// one for its key, while a key nobody wrote again still comes back.
+    #[tokio::test]
+    async fn a_refused_create_keeps_a_value_written_after_its_drop() {
+        use super::{TestHook, MINT_CLEANUP_HOOK};
+        let (_g, _base, repo) = keep_local_repo("orphan-create-late").await;
+        append_config(
+            &repo,
+            "[branch \"x\"]\n\tremote = stale\n\tmerge = refs/heads/gone\n",
+        );
+        let hook: TestHook = {
+            let repo = repo.clone();
+            Arc::new(move || {
+                let repo = repo.clone();
+                Box::pin(async move {
+                    run(&repo, &["config", "branch.x.remote", "late"]).await;
+                })
+            })
+        };
+        let created = MINT_CLEANUP_HOOK
+            .scope(hook, create_no_track(&repo, "x", Some("no-such-start")))
+            .await;
+        assert!(created.is_err());
+        assert!(!branch_exists(&repo, "x").await);
+        assert_eq!(
+            run(&repo, &["config", "--get-all", "branch.x.remote"]).await,
+            "late\n"
+        );
+        assert_eq!(
+            run(&repo, &["config", "--get", "branch.x.merge"]).await,
+            "refs/heads/gone\n"
+        );
+    }
+
+    /// Runs a create of `name` over `config` whose section removal answers and whose unset
+    /// of `branch.<name>.remote` loses the config lock, and answers the `--add`s it spawned
+    /// beside that key's `--get-all` and `--get`; the lock comes off at the first `--add`,
+    /// else after the create.
+    async fn create_with_a_failed_remote_unset(
+        repo_name: &str,
+        name: &str,
+        config: &str,
+    ) -> (Vec<String>, String, String) {
+        let (_g, _base, repo) = keep_local_repo(repo_name).await;
+        append_config(&repo, config);
+        let key = format!("branch.{name}.remote");
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let create = create_no_track(&repo, name, None);
+        let created = hold_config_lock_from_unset(&repo, &key, seen.clone(), create).await;
+        assert!(
+            matches!(&created, Err(AppError::Command(m)) if m == BUSY_CREATE),
+            "{created:?}"
+        );
+        assert!(!branch_exists(&repo, name).await);
+        let seen = seen.lock().unwrap().clone();
+        let removal = format!("config --remove-section branch.{name}");
+        assert!(seen.contains(&removal), "{seen:#?}");
+        let adds: Vec<String> = seen
+            .into_iter()
+            .filter(|argv| argv.starts_with("config --local --add "))
+            .collect();
+        let lock = std::path::Path::new(&repo).join(".git").join("config.lock");
+        if adds.is_empty() {
+            std::fs::remove_file(lock).expect("the held config.lock");
+        }
+        let all = run(&repo, &["config", "--get-all", &key]).await;
+        let get = run(&repo, &["config", "--get", &key]).await;
+        (adds, all, get)
+    }
+
+    /// A survivor under a capitalised header that is not the key's original last value
+    /// gets the dropped last value back after it.
+    #[tokio::test]
+    async fn a_failed_unset_puts_back_the_last_value_after_an_earlier_survivor() {
+        let config = "[Branch \"n\"]\n\tremote = b\n[branch \"n\"]\n\tremote = a\n";
+        let (adds, all, get) =
+            create_with_a_failed_remote_unset("orphan-survivor-first", "n", config).await;
+        assert_eq!(adds, ["config --local --add branch.n.remote a"]);
+        assert_eq!((all.as_str(), get.as_str()), ("b\na\n", "a\n"));
+    }
+
+    /// A survivor under a capitalised header that is the key's original last value keeps
+    /// the effective value, and nothing is added after it.
+    #[tokio::test]
+    async fn a_failed_unset_adds_nothing_after_a_surviving_last_value() {
+        let config = "[branch \"n\"]\n\tremote = a\n[Branch \"n\"]\n\tremote = b\n";
+        let (adds, all, get) =
+            create_with_a_failed_remote_unset("orphan-survivor-last", "n", config).await;
+        assert!(adds.is_empty(), "{adds:#?}");
+        assert_eq!((all.as_str(), get.as_str()), ("b\n", "b\n"));
+    }
+
+    /// A value the drop took from one header while a survivor under the other repeats it
+    /// still comes back, so the key's original last value goes back last.
+    #[tokio::test]
+    async fn a_failed_unset_puts_back_a_value_a_survivor_repeats() {
+        let config = concat!(
+            "[branch \"n\"]\n\tremote = a\n",
+            "[Branch \"n\"]\n\tremote = b\n\tremote = c\n",
+            "[branch \"n\"]\n\tremote = b\n",
+        );
+        let (adds, all, get) =
+            create_with_a_failed_remote_unset("orphan-survivor-repeat", "n", config).await;
+        let add = |value: &str| format!("config --local --add branch.n.remote {value}");
+        assert_eq!(adds, [add("a"), add("b")]);
+        assert_eq!((all.as_str(), get.as_str()), ("b\nc\na\nb\n", "b\n"));
+    }
+
+    /// The put-back rule per key, values compared with their multiplicity: a survivor the
+    /// drop left strikes no dropped record, a value-less record equals only another, and
+    /// the adds keep `dropped` order across keys.
+    #[test]
+    fn the_put_back_rule_tells_survivors_from_other_writers() {
+        // Records separated by spaces: `v` is `remote = v`, `k:v` is `k = v`, and `~` is a
+        // value-less `remote`.
+        let records = |text: &str| -> Vec<(String, Option<String>)> {
+            let remote = "branch.n.remote".to_string();
+            text.split_whitespace()
+                .map(|record| match (record, record.split_once(':')) {
+                    ("~", _) => (remote.clone(), None),
+                    (_, Some((key, value))) => (format!("branch.n.{key}"), Some(value.into())),
+                    (_, None) => (remote.clone(), Some(record.into())),
+                })
+                .collect()
+        };
+        // (before, now, dropped, wanted adds)
+        let rows: [(&str, &str, &str, &str); 16] = [
+            ("b a", "b", "a", "a"),
+            ("a b", "b", "a", ""),
+            ("a b c b", "b c", "a b", "a b"),
+            ("x w x", "x w", "x", "x"),
+            ("a b a", "a b", "a", "a"),
+            ("b a", "b", "b a", "a"),
+            ("z w y z", "z w", "z w y z", "y z"),
+            ("z w y z", "z w", "y z", "y z"),
+            ("stale", "late", "stale", ""),
+            ("x", "x x", "x", ""),
+            ("a b", "a a", "b", ""),
+            ("a", "", "a", "a"),
+            ("~", "true", "~", ""),
+            ("true", "~", "true", ""),
+            ("~ a", "~", "~ a", "a"),
+            ("a m:x p:y b", "m:late", "a m:x p:y b", "a p:y b"),
+        ];
+        let mut wrong = Vec::new();
+        for (before, now, dropped, want) in rows {
+            let (before_records, now_records) = (records(before), records(now));
+            let got = super::records_to_put_back(&before_records, &now_records, &records(dropped));
+            if got != records(want) {
+                wrong.push((before, now, dropped, got));
+            }
+        }
+        assert!(wrong.is_empty(), "wrong answers: {wrong:?}");
+    }
+
+    /// A marked create whose unsets all answer still mints when its re-read fails,
+    /// keeping the mark and dropping the other leftover key.
+    #[tokio::test]
+    async fn a_marked_create_with_a_failed_reread_still_mints() {
+        use super::SECTION_REREAD_FAILS;
+        let (_g, _base, repo) = keep_local_repo("orphan-marked-reread").await;
+        append_config(
+            &repo,
+            "[branch \"k\"]\n\tremote = stale\n\tgitdesktopLocalOnly = true\n",
+        );
+        let created = SECTION_REREAD_FAILS
+            .scope((), create_no_track(&repo, "k", None))
+            .await;
+        assert!(created.is_ok(), "{created:?}");
+        assert!(branch_exists(&repo, "k").await);
+        assert!(super::branch_keep_local(&repo, "k").await.unwrap());
+        assert!(!git_ok(&repo, &["config", "--get", "branch.k.remote"]).await);
+    }
+
+    /// A section removal that loses the config lock stops a rename with the busy refusal,
+    /// the leftover section as it was and nothing renamed.
+    #[tokio::test]
+    async fn a_rename_whose_section_removal_loses_the_config_lock_answers_busy() {
+        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+        const BUSY_RENAME: &str = "Another Git process was saving this repository's settings, so the branch wasn't renamed — try again.";
+        const REMOVAL: &str = "config --remove-section branch.dst";
+        let (_g, _base, repo) = keep_local_repo("orphan-removal-busy").await;
+        run(&repo, &["branch", "src"]).await;
+        append_config(
+            &repo,
+            "[branch \"dst\"]\n\tremote = stale\n\tmerge = refs/heads/gone\n",
+        );
+        let before = branch_section(&repo, "dst").await;
+        let spawned = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let held = Arc::new(AtomicBool::new(false));
+        let hook = {
+            let (repo, spawned, held) = (repo.clone(), spawned.clone(), held.clone());
+            Arc::new(move |args: &[&str]| {
+                let argv = args.join(" ");
+                if argv == REMOVAL && !held.swap(true, SeqCst) {
+                    hold_config_lock(&repo);
+                }
+                spawned.lock().unwrap().push(argv);
+            })
+        };
+        let renamed = GIT_SPAWN_LOG
+            .scope(
+                hook,
+                git_rename_branch_core(
+                    &AppState::default(),
+                    repo.clone(),
+                    "src".into(),
+                    "dst".into(),
+                ),
+            )
+            .await;
+        let lock = std::path::Path::new(&repo).join(".git").join("config.lock");
+        let was_held = lock.exists();
+        if was_held {
+            std::fs::remove_file(&lock).expect("the held config.lock");
+        }
+        let refused = renamed.err();
+        let spawned = spawned.lock().unwrap().clone();
+        assert!(was_held, "{refused:?} {spawned:#?}");
+        assert!(
+            matches!(&refused, Some(AppError::Command(m)) if m == BUSY_RENAME),
+            "{refused:?}"
+        );
+        let removals = spawned.iter().filter(|argv| *argv == REMOVAL).count();
+        assert_eq!(removals, 2, "the removal and its retry: {spawned:#?}");
+        assert_eq!(spawned.last().map(String::as_str), Some(REMOVAL));
+        assert_eq!(branch_section(&repo, "dst").await, before);
+        assert!(branch_exists(&repo, "src").await);
+        assert!(!branch_exists(&repo, "dst").await);
+    }
+
+    /// A section removal that fails for a reason other than the config lock answers git's
+    /// own failure.
+    #[tokio::test]
+    async fn a_section_removal_failing_otherwise_answers_gits_failure() {
+        let (_g, _base, repo) = keep_local_repo("orphan-removal-broken").await;
+        append_config(&repo, "[branch \"b\"]\n\tremote = stale\n");
+        let config = std::path::Path::new(&repo).join(".git").join("config");
+        let bytes = std::fs::read(&config).unwrap();
+        let hook = {
+            let repo = repo.clone();
+            Arc::new(move |args: &[&str]| {
+                if args == ["config", "--remove-section", "branch.b"] {
+                    append_config(&repo, "[broken\n");
+                }
+            })
+        };
+        let created = GIT_SPAWN_LOG
+            .scope(hook, create_no_track(&repo, "b", None))
+            .await;
+        // The refused removal changed nothing: only the broken line follows the saved bytes.
+        let after = std::fs::read(&config).unwrap();
+        std::fs::write(&config, &bytes).unwrap();
+        assert!(matches!(&created, Err(AppError::Git { .. })), "{created:?}");
+        assert!(
+            after.starts_with(&bytes),
+            "{}",
+            String::from_utf8_lossy(&after)
+        );
+        assert_eq!(&after[bytes.len()..], b"[broken\n");
+        assert!(!branch_exists(&repo, "b").await);
+    }
+
+    #[test]
+    fn records_gone_counts_each_listing() {
+        let rec = |key: &str, value: Option<&str>| (key.to_string(), value.map(str::to_string));
+        let before = [
+            rec("branch.x.remote", Some("a")),
+            rec("branch.x.remote", Some("a")),
+            rec("branch.x.flag", None),
+        ];
+        assert_eq!(
+            super::records_gone(&before, &[rec("branch.x.remote", Some("a"))]),
+            [
+                rec("branch.x.remote", Some("a")),
+                rec("branch.x.flag", None)
+            ]
+        );
+        assert!(super::records_gone(&before, &before).is_empty());
+    }
+
+    #[test]
+    fn branch_section_keys_reads_exact_subsections() {
+        use super::branch_section_keys;
+        let listed = "branch.feat.v2.remote\norigin\0branch.feat.v2.flag\0branch.X.remote\nother\0\
+                      branch.x.merge\nrefs/heads/x\0core.bare\nfalse\0branch.x.merge\nrefs/heads/y\0";
+        assert_eq!(
+            branch_section_keys(listed, "feat.v2"),
+            ["branch.feat.v2.remote", "branch.feat.v2.flag"]
+        );
+        assert_eq!(branch_section_keys(listed, "x"), ["branch.x.merge"]);
+        assert_eq!(branch_section_keys(listed, "X"), ["branch.X.remote"]);
+        assert!(branch_section_keys("", "x").is_empty());
+    }
+
+    /// A detached sibling at the deleted tip commits after the delete: the delete is put
+    /// back and the refusal says the checkout moved, not that the branch is checked out.
+    #[tokio::test]
+    async fn delete_branch_names_a_sibling_whose_head_only_moved() {
+        let (g, repo, feat, _head) = delete_fixture("del-moved").await;
+        let wt = g.path().join("moved-wt").to_string_lossy().into_owned();
+        run(&repo, &["worktree", "add", "-q", "--detach", &wt, "feat"]).await;
+        let hook = git_at_phase(
+            DeletePhase::AfterDelete,
+            &wt,
+            &["commit", "-q", "--allow-empty", "-m", "moved"],
+        );
+        let err = DELETE_PHASE_HOOK
+            .scope(hook, delete(&AppState::default(), &repo, "feat", None))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, AppError::Command(m)
+                if m.starts_with("feat wasn't deleted: the checkout at ")
+                    && m.ends_with(" moved to another commit while the delete ran, and it may \
+                                    have been using feat. Try again.")),
+            "{err:?}"
+        );
+        assert_eq!(full_ref_tip(&repo, "refs/heads/feat").await, Some(feat));
+    }
+
+    #[test]
+    fn previous_branch_names_walks_renames_above_the_creation_entry() {
+        use super::previous_branch_names;
+        let walk = |subjects: &[&str], branch: &str| {
+            let subjects: Vec<String> = subjects.iter().map(|s| s.to_string()).collect();
+            previous_branch_names(&subjects, branch)
+        };
+        let created = "branch: Created from main";
+        let renamed = "Branch: renamed refs/heads/old to refs/heads/new";
+        assert_eq!(walk(&[renamed, created], "new"), ["old"]);
+        assert_eq!(
+            walk(
+                &[
+                    "Branch: renamed refs/heads/mid to refs/heads/new",
+                    "Branch: renamed refs/heads/old to refs/heads/mid",
+                    created,
+                ],
+                "new"
+            ),
+            ["mid", "old"]
+        );
+        assert_eq!(
+            walk(
+                &["Branch: renamed refs/heads/new to refs/heads/New", renamed],
+                "New"
+            ),
+            ["new", "old"]
+        );
+        // A stale rename entry under a creation entry is never reached.
+        assert!(walk(&[created, renamed], "new").is_empty());
+        assert!(walk(
+            &["branch: Created from refs/remotes/origin/topic", renamed],
+            "new"
+        )
+        .is_empty());
+        assert_eq!(
+            walk(&["commit: x", renamed, "branch: Created from HEAD"], "new"),
+            ["old"]
+        );
+        assert_eq!(
+            walk(
+                &["Branch: renamed refs/heads/old to refs/heads/Feat/x"],
+                "feat/x"
+            ),
+            ["old"]
+        );
+        for skipped in [
+            "commit: Branch: renamed refs/heads/a to refs/heads/new",
+            "branch: renamed refs/heads/a to refs/heads/new",
+            "Branch: copied refs/heads/a to refs/heads/new",
+            "Branch: renamed refs/heads/a b to refs/heads/new",
+            "Branch: renamed refs/heads/ to refs/heads/new",
+        ] {
+            assert!(walk(&[skipped], "new").is_empty(), "{skipped}");
+        }
+    }
+
+    #[test]
+    fn parse_reflog_batch_groups_each_ref_newest_first() {
+        use super::parse_reflog_batch;
+        let out = "refs/heads/b@{0}\tBranch: renamed refs/heads/a to refs/heads/b\n\
+                   refs/heads/b@{1}\tbranch: Created from main\n\
+                   refs/heads/x@{y@{0}\tcommit: a\tb\n\
+                   refs/heads/a2@{0}\tcommit: c\n\
+                   no tab here\n\
+                   refs/heads/q\tno selector\n";
+        let map = parse_reflog_batch(out);
+        assert_eq!(
+            map.get("refs/heads/b").unwrap(),
+            &[
+                "Branch: renamed refs/heads/a to refs/heads/b",
+                "branch: Created from main"
+            ]
+        );
+        assert_eq!(map.get("refs/heads/x@{y").unwrap(), &["commit: a\tb"]);
+        assert_eq!(map.get("refs/heads/a2").unwrap(), &["commit: c"]);
+        assert_eq!(map.len(), 3, "{map:?}");
+        assert!(parse_reflog_batch("").is_empty());
+    }
+
+    #[test]
+    fn parse_symref_head_reads_only_the_head_symref_line() {
+        use super::parse_symref_head;
+        let sha = "a".repeat(40);
+        let f1 = format!(
+            "ref: refs/heads/main\tHEAD\n{sha}\tHEAD\n{sha}\trefs/heads/old\n{sha}\trefs/heads/x/refs/heads/old\n"
+        );
+        assert_eq!(parse_symref_head(&f1).as_deref(), Some("refs/heads/main"));
+        assert_eq!(parse_symref_head(&format!("{sha}\tHEAD\n")), None);
+        assert_eq!(
+            parse_symref_head("ref: refs/heads/main\trefs/heads/x\n"),
+            None
+        );
+        assert_eq!(parse_symref_head("ref: \tHEAD\n"), None);
+    }
+
+    #[test]
+    fn parse_branch_upstream_reads_the_exact_line_and_its_tracking_ref() {
+        use super::parse_branch_upstream;
+        use crate::git::remote::Upstream;
+        let own = "refs/heads/p\0refs/heads/p\0origin\0\0refs/remotes/origin/p\n\
+                   refs/heads/p/child\0refs/heads/c\0origin\0\0refs/remotes/origin/c\n";
+        let line = parse_branch_upstream(own, "refs/heads/p").unwrap();
+        assert_eq!(line.upstream, Upstream::Branch("p".into()));
+        assert_eq!((line.remote.as_str(), line.gone), ("origin", false));
+        assert_eq!(line.tracking_ref, "refs/remotes/origin/p");
+        let child_only = "refs/heads/p/child\0refs/heads/c\0origin\0\0refs/remotes/origin/c\n";
+        assert_eq!(parse_branch_upstream(child_only, "refs/heads/p"), None);
+        let gone = parse_branch_upstream(
+            "refs/heads/g\0refs/heads/g\0origin\0[gone]\0\n",
+            "refs/heads/g",
+        )
+        .unwrap();
+        assert!(gone.gone && gone.live_branch().is_none());
+        assert_eq!(gone.tracking_ref, "");
+    }
+
+    /// A repository whose `origin` is itself, never fetched (so no
+    /// `refs/remotes/origin/HEAD` until a row pins one), with reflogs on.
+    async fn copy_repo(tag: &str) -> (tempfile::TempDir, std::path::PathBuf, String) {
+        let (guard, base, repo) = keep_local_repo(tag).await;
+        run(&repo, &["config", "core.logAllRefUpdates", "true"]).await;
+        run(&repo, &["remote", "add", "origin", &repo]).await;
+        (guard, base, repo)
+    }
+
+    /// `name` created tracking `origin/<up>`, its tracking ref minted at HEAD.
+    async fn tracking_branch(repo: &str, name: &str, up: &str) {
+        let tracking = format!("refs/remotes/origin/{up}");
+        run(repo, &["update-ref", &tracking, "HEAD"]).await;
+        run(repo, &["branch", "--track", name, &tracking]).await;
+    }
+
+    /// Pins the local `refs/remotes/origin/HEAD` to `origin/<target>`, or removes it, and
+    /// asserts the pin before any row reads it.
+    async fn pin_remote_head(repo: &str, target: Option<&str>) {
+        if let Some(target) = target {
+            let to = format!("refs/remotes/origin/{target}");
+            run(repo, &["symbolic-ref", "refs/remotes/origin/HEAD", &to]).await;
+        } else {
+            let _ = git_ok(repo, &["symbolic-ref", "-d", "refs/remotes/origin/HEAD"]).await;
+        }
+        let present = git_ok(repo, &["symbolic-ref", "-q", "refs/remotes/origin/HEAD"]).await;
+        assert_eq!(present, target.is_some(), "the remote-HEAD pin");
+    }
+
+    #[tokio::test]
+    async fn renamed_copy_of_reads_the_reflog_behind_a_live_upstream() {
+        use super::{read_branch_upstream, renamed_copy_of, RenamedCopy};
+        let (_g, base, repo) = copy_repo("renamed-copy").await;
+        let copy = |up: &str, measured: bool| {
+            Some(RenamedCopy {
+                remote: "origin".into(),
+                upstream_branch: up.into(),
+                default_measured: measured,
+            })
+        };
+        tracking_branch(&repo, "old", "old").await;
+        run(&repo, &["branch", "-m", "old", "new"]).await;
+        tracking_branch(&repo, "c1", "c1").await;
+        run(&repo, &["branch", "-m", "c1", "mid"]).await;
+        run(&repo, &["branch", "-m", "mid", "chain"]).await;
+        tracking_branch(&repo, "feat2", "feat1").await;
+        tracking_branch(&repo, "hotfix", "release-1.2").await;
+        tracking_branch(&repo, "dflt", "dflt").await;
+        run(&repo, &["branch", "-m", "dflt", "dcopy"]).await;
+        tracking_branch(&repo, "same", "same").await;
+        tracking_branch(&repo, "g", "g").await;
+        run(&repo, &["branch", "-m", "g", "gone"]).await;
+        run(&repo, &["update-ref", "-d", "refs/remotes/origin/g"]).await;
+        run(&repo, &["branch", "--track", "lo", "main"]).await;
+        run(&repo, &["branch", "-m", "lo", "lo2"]).await;
+        tracking_branch(&repo, "feat", "feat").await;
+        run(&repo, &["branch", "-M", "feat", "Feat"]).await;
+        tracking_branch(&repo, "ob", "ob").await;
+        run(&repo, &["config", "branch.ob.merge", "ob"]).await;
+        run(&repo, &["branch", "-m", "ob", "nb"]).await;
+        run(&repo, &["branch", "par/child"]).await;
+        run(&repo, &["config", "core.logAllRefUpdates", "false"]).await;
+        tracking_branch(&repo, "nl", "nl").await;
+        run(&repo, &["branch", "-m", "nl", "nolog"]).await;
+
+        pin_remote_head(&repo, None).await;
+        assert_eq!(
+            renamed_copy_of(&repo, "new").await.unwrap(),
+            copy("old", false)
+        );
+        assert_eq!(
+            renamed_copy_of(&repo, "chain").await.unwrap(),
+            copy("c1", false)
+        );
+        assert_eq!(
+            renamed_copy_of(&repo, "Feat").await.unwrap(),
+            copy("feat", false)
+        );
+        // A bare `branch.<b>.merge = ob` lists with an empty `%(upstream:remoteref)` (and no
+        // remote or track) under git 2.51.1, so it reads as untracked: no renamed copy.
+        assert_eq!(renamed_copy_of(&repo, "nb").await.unwrap(), None);
+        // Unmeasured does not exclude: the default's renamed copy still answers.
+        assert_eq!(
+            renamed_copy_of(&repo, "dcopy").await.unwrap(),
+            copy("dflt", false)
+        );
+        for none in [
+            "feat2", "hotfix", "same", "gone", "lo2", "nolog", "missing", "main", "par",
+        ] {
+            assert_eq!(renamed_copy_of(&repo, none).await.unwrap(), None, "{none}");
+        }
+        pin_remote_head(&repo, Some("dflt")).await;
+        assert_eq!(renamed_copy_of(&repo, "dcopy").await.unwrap(), None);
+        assert_eq!(
+            renamed_copy_of(&repo, "new").await.unwrap(),
+            copy("old", true)
+        );
+        // A dangling origin/HEAD: `symbolic-ref --quiet` still prints its target.
+        let dangling = "refs/remotes/origin/nope";
+        run(
+            &repo,
+            &["symbolic-ref", "refs/remotes/origin/HEAD", dangling],
+        )
+        .await;
+        assert!(!git_ok(&repo, &["rev-parse", "--verify", "-q", dangling]).await);
+        assert_eq!(
+            renamed_copy_of(&repo, "new").await.unwrap(),
+            copy("old", false),
+            "a dangling default is unmeasured"
+        );
+        // A branch spelled like the target: `rev-parse` resolves it, the exact read does not.
+        run(&repo, &["branch", dangling]).await;
+        let peel = "refs/remotes/origin/nope^{commit}";
+        assert!(git_ok(&repo, &["rev-parse", "--verify", "-q", peel]).await);
+        assert_eq!(
+            renamed_copy_of(&repo, "new").await.unwrap(),
+            copy("old", false),
+            "a branch named like the dangling target measures nothing"
+        );
+        run(&repo, &["fetch", "-q", "origin"]).await;
+        run(
+            &repo,
+            &["symbolic-ref", "refs/remotes/origin/HEAD", "FETCH_HEAD"],
+        )
+        .await;
+        assert!(
+            git_ok(&repo, &["show-ref", "--verify", "--quiet", "FETCH_HEAD"]).await,
+            "the old argv would measure FETCH_HEAD"
+        );
+        assert_eq!(
+            renamed_copy_of(&repo, "new").await.unwrap(),
+            copy("old", false),
+            "a root ref target is unmeasured"
+        );
+        pin_remote_head(&repo, Some("dflt")).await;
+        // Validation refuses before any spawn, so a non-repository answers too.
+        let nowhere = base.to_string_lossy().into_owned();
+        assert_eq!(renamed_copy_of(&nowhere, "a~1").await.unwrap(), None);
+        assert!(renamed_copy_of(&nowhere, "new").await.is_err());
+
+        assert_eq!(read_branch_upstream(&repo, "par").await.unwrap(), None);
+        run(
+            &repo,
+            &[
+                "config",
+                "--replace-all",
+                "remote.origin.fetch",
+                "+refs/heads/*:refs/remotes/origin/mapped/*",
+            ],
+        )
+        .await;
+        run(
+            &repo,
+            &["update-ref", "refs/remotes/origin/mapped/n", "HEAD"],
+        )
+        .await;
+        run(&repo, &["branch", "n"]).await;
+        run(&repo, &["config", "branch.n.remote", "origin"]).await;
+        run(&repo, &["config", "branch.n.merge", "refs/heads/n"]).await;
+        let mapped = read_branch_upstream(&repo, "n").await.unwrap().unwrap();
+        assert_eq!(mapped.tracking_ref, "refs/remotes/origin/mapped/n");
+        run(
+            &repo,
+            &[
+                "config",
+                "--replace-all",
+                "remote.origin.fetch",
+                "+refs/heads/main:refs/remotes/origin/main",
+            ],
+        )
+        .await;
+        let narrow = read_branch_upstream(&repo, "n").await.unwrap().unwrap();
+        assert_eq!(narrow.tracking_ref, "");
+    }
+
+    /// One listing: two renamed copies, a stacked branch, a same-name branch and the
+    /// measured default's renamed copy, plus the rows' push-destination fields. Deleting a
+    /// candidate from the hook fails its chunk's reflog read: those rows read false and the
+    /// listing stands.
+    #[tokio::test]
+    async fn listing_flags_renamed_copies_from_one_batched_reflog_read() {
+        use super::{named_push_fields, TestHook, LISTING_REFLOG_HOOK};
+        let (_g, _base, repo) = copy_repo("list-renamed").await;
+        tracking_branch(&repo, "o1", "o1").await;
+        run(&repo, &["branch", "-m", "o1", "n1"]).await;
+        tracking_branch(&repo, "o2", "o2").await;
+        run(&repo, &["branch", "-m", "o2", "n2"]).await;
+        tracking_branch(&repo, "feat2", "feat1").await;
+        tracking_branch(&repo, "same", "same").await;
+        tracking_branch(&repo, "dflt", "dflt").await;
+        run(&repo, &["branch", "-m", "dflt", "dcopy"]).await;
+        for (key, value) in [
+            ("remote.mir.url", repo.as_str()),
+            ("remote.mir.fetch", "+refs/heads/*:refs/remotes/mir/*"),
+            ("remote.mir.mirror", "true"),
+        ] {
+            run(&repo, &["config", key, value]).await;
+        }
+        run(&repo, &["update-ref", "refs/remotes/mir/m", "HEAD"]).await;
+        run(&repo, &["branch", "--track", "m", "refs/remotes/mir/m"]).await;
+        pin_remote_head(&repo, Some("dflt")).await;
+        let names = ["n1", "n2", "feat2", "same", "dcopy"];
+        let flags = |rows: &[crate::git::types::Branch]| -> Vec<bool> {
+            names
+                .iter()
+                .map(|n| {
+                    rows.iter()
+                        .find(|b| b.name == *n)
+                        .unwrap()
+                        .renamed_from_upstream
+                })
+                .collect()
+        };
+        let rows = git_branches(repo.clone()).await.unwrap();
+        assert_eq!(flags(&rows), [true, true, false, false, false]);
+        let row = |name: &str| rows.iter().find(|b| b.name == name).unwrap().clone();
+        let same = row("same");
+        assert_eq!(
+            (
+                same.named_push_remote.as_deref(),
+                same.named_push_branch.as_deref(),
+                same.named_push_refused
+            ),
+            (Some("origin"), Some("same"), false)
+        );
+        let mirror = row("m");
+        assert_eq!(
+            (
+                mirror.named_push_remote,
+                mirror.named_push_branch,
+                mirror.named_push_refused
+            ),
+            (None, None, true)
+        );
+        assert_eq!(named_push_fields(None), (None, None, false));
+
+        let tip = run(&repo, &["rev-parse", "refs/heads/feat2"])
+            .await
+            .trim()
+            .to_string();
+        let hook: TestHook = {
+            let repo = repo.clone();
+            Arc::new(move || {
+                let (repo, tip) = (repo.clone(), tip.clone());
+                Box::pin(async move {
+                    run(&repo, &["update-ref", "-d", "refs/heads/feat2", &tip]).await;
+                })
+            })
+        };
+        let rows = LISTING_REFLOG_HOOK
+            .scope(hook, git_branches(repo.clone()))
+            .await
+            .unwrap();
+        assert_eq!(flags(&rows), [false, false, false, false, false]);
+    }
+
+    /// A routing read that fails for the repository still lists every row, each with its
+    /// push-destination fields unread (`named_push_fields(None)`). The routing hook breaks
+    /// `.git/config` for that read alone; the reflog hook restores it.
+    #[tokio::test]
+    async fn listing_survives_a_failed_routing_read() {
+        use super::{TestHook, LISTING_REFLOG_HOOK, LISTING_ROUTING_HOOK};
+        let (_g, _base, repo) = copy_repo("list-routing").await;
+        tracking_branch(&repo, "o1", "o1").await;
+        run(&repo, &["branch", "-m", "o1", "n1"]).await;
+        tracking_branch(&repo, "same", "same").await;
+        let whole = git_branches(repo.clone()).await.unwrap();
+        let config = std::path::Path::new(&repo).join(".git").join("config");
+        let saved = std::fs::read(&config).unwrap();
+        let file_hook = |bytes: Vec<u8>| -> TestHook {
+            let config = config.clone();
+            Arc::new(move || {
+                let (config, bytes) = (config.clone(), bytes.clone());
+                Box::pin(async move { std::fs::write(&config, bytes).unwrap() })
+            })
+        };
+        let broken = [saved.as_slice(), b"[broken\n"].concat();
+        let rows = LISTING_ROUTING_HOOK
+            .scope(
+                file_hook(broken),
+                LISTING_REFLOG_HOOK.scope(file_hook(saved.clone()), git_branches(repo.clone())),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read(&config).unwrap(),
+            saved,
+            "the config restored"
+        );
+        let names = |rows: &[crate::git::types::Branch]| -> Vec<String> {
+            rows.iter().map(|b| b.name.clone()).collect()
+        };
+        assert_eq!(names(&rows), names(&whole));
+        let same = whole.iter().find(|b| b.name == "same").unwrap();
+        assert_eq!(
+            same.named_push_remote.as_deref(),
+            Some("origin"),
+            "read whole"
+        );
+        for row in &rows {
+            let wire = serde_json::to_value(row).unwrap();
+            assert_eq!(
+                (
+                    &wire["namedPushRemote"],
+                    &wire["namedPushBranch"],
+                    &wire["namedPushRefused"]
+                ),
+                (
+                    &serde_json::Value::Null,
+                    &serde_json::Value::Null,
+                    &serde_json::Value::Bool(false)
+                ),
+                "{}",
+                row.name
+            );
+        }
+        let n1 = rows.iter().find(|b| b.name == "n1").unwrap();
+        assert!(
+            n1.renamed_from_upstream,
+            "the reflog read ran on the restored config"
+        );
+    }
 
     // Full decision table for the create-branch argv: checkout × start_point ×
     // no_track (8 cases). The no_track=false rows are a regression guard — their argv
@@ -3096,7 +8341,18 @@ mod tests {
         // The whole point of the stricter gate: `~`/`^` shapes RESOLVE under
         // `rev-parse --verify refs/heads/…`, so an existence probe alone passes
         // them and the caller proceeds against an ancestor commit.
-        for bad in ["feature~1", "main^", "HEAD@{1}", "main..other", "a^{commit}", "@"] {
+        // `@{-N}` is the Nth previous branch, which git expands into the name it mints.
+        let bad_names = [
+            "feature~1",
+            "main^",
+            "HEAD@{1}",
+            "main..other",
+            "a^{commit}",
+            "@",
+            "@{-1}",
+            "@{-2}",
+        ];
+        for bad in bad_names {
             assert!(validate_ref_name(bad).is_ok(), "ref gate accepts {bad:?}");
             assert!(
                 validate_branch_name(bad).is_err(),
@@ -3141,7 +8397,7 @@ mod tests {
     // --- Real-repo test for the `--no-track` seam (temp_dir, git on PATH). ---
 
     async fn run(repo: &str, args: &[&str]) -> String {
-        run_git(Some(repo), args, DEFAULT_TIMEOUT)
+        run_git(Some(repo), args, TEST_GIT_HANG_GUARD)
             .await
             .unwrap()
             .stdout_lossy()
@@ -3158,8 +8414,61 @@ mod tests {
         (dir, path)
     }
 
+    /// Whether a `git worktree list --porcelain` listing registers a worktree whose
+    /// folder is named `folder`. Compares the last path component: the throwaway
+    /// worktrees sit inside [`temp_base`]'s random dir, which can itself contain `folder`.
+    fn worktree_listed(porcelain: &str, folder: &str) -> bool {
+        crate::git::ops::parse_worktree_paths(porcelain)
+            .iter()
+            .any(|path| {
+                std::path::Path::new(path).file_name() == Some(std::ffi::OsStr::new(folder))
+            })
+    }
+
+    /// Asserts the listing registers the main checkout at `repo` but no worktree named
+    /// `gone`. The positive arm proves the listing parsed, so the negative one tests
+    /// something.
+    fn assert_worktree_unregistered(porcelain: &str, repo: &std::path::Path, gone: &str) {
+        let main = repo
+            .file_name()
+            .and_then(|name| name.to_str())
+            .expect("the main checkout has a folder name");
+        assert!(
+            worktree_listed(porcelain, main),
+            "the main checkout {main} is listed: {porcelain}"
+        );
+        assert!(
+            !worktree_listed(porcelain, gone),
+            "the throwaway worktree is unregistered: {porcelain}"
+        );
+    }
+
+    #[test]
+    fn worktree_listed_matches_the_folder_name_only() {
+        let main_only = "worktree /tmp/gd-branches-update-deleted-base-wtX3Nv/repo\n\
+                         HEAD 0123456789abcdef0123456789abcdef01234567\n\
+                         branch refs/heads/main\n\n";
+        assert!(worktree_listed(main_only, "repo"));
+        assert!(!worktree_listed(main_only, "deleted-base-wt"));
+        let with_wt = format!(
+            "{main_only}worktree /tmp/gd-branches-update-deleted-base-wtX3Nv/deleted-base-wt/\n\
+             HEAD 0123456789abcdef0123456789abcdef01234567\n\
+             detached\n\n"
+        );
+        assert!(worktree_listed(&with_wt, "deleted-base-wt"));
+        assert!(!worktree_listed(&with_wt, "base-wt"));
+        // Windows `Path` also splits on a backslash.
+        #[cfg(windows)]
+        assert!(worktree_listed(
+            "worktree C:\\t\\deleted-base-wt\n",
+            "deleted-base-wt"
+        ));
+    }
+
+    /// Pins the files ref backend: several tests read or write loose ref, reflog and
+    /// lock files, which a machine default of `reftable` would not create.
     async fn init_repo(repo_s: &str, seed_file: &str) {
-        run(repo_s, &["init", "-q"]).await;
+        run(repo_s, &["-c", "init.defaultRefFormat=files", "init", "-q"]).await;
         run(repo_s, &["config", "user.email", "t@t.local"]).await;
         run(repo_s, &["config", "user.name", "T"]).await;
         std::fs::write(std::path::Path::new(repo_s).join(seed_file), "hello\n").unwrap();
@@ -3345,7 +8654,7 @@ mod tests {
             run_git(
                 Some(&repo_s),
                 &["rev-parse", "--abbrev-ref", "y@{upstream}"],
-                DEFAULT_TIMEOUT,
+                TEST_GIT_HANG_GUARD,
             )
             .await
             .is_err(),
@@ -3611,6 +8920,12 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn upstream_atom_index_names_the_upstream_atom() {
+        let atoms: Vec<&str> = PUSH_DESTINATION_ATOMS.split("%00").collect();
+        assert_eq!(atoms.get(UPSTREAM_ATOM_INDEX), Some(&"%(upstream)"));
+    }
+
     /// The retry-once, live, over the status read's own format: an extended format this
     /// git rejects (an unknown atom, and a known atom with an unknown argument) re-runs
     /// the base format, so the read still answers with the tracking fields and no push
@@ -3649,7 +8964,7 @@ mod tests {
             let raw = run_git_raw(
                 Some(&repo_s),
                 &["for-each-ref", &refname, &format!("--format={bogus}")],
-                DEFAULT_TIMEOUT,
+                TEST_GIT_HANG_GUARD,
             )
             .await
             .unwrap();
@@ -3673,9 +8988,19 @@ mod tests {
             .unwrap();
         assert_eq!(parse_upstream_tracking(&text, &refname), tracked);
         let line = text.lines().next().unwrap();
-        // The base format's 4 fields plus the 4 atoms, whatever their values.
-        assert_eq!(line.split('\0').count(), 8, "{line:?}");
-        assert_eq!(line.split('\0').nth(4), Some("origin"), "{line:?}");
+        // The base format's fields plus the push atoms, whatever their values.
+        let base_fields = crate::git::remote::UPSTREAM_TRACKING_FIELDS;
+        let push_atoms = PUSH_DESTINATION_ATOMS.split("%00").count();
+        assert_eq!(
+            line.split('\0').count(),
+            base_fields + push_atoms,
+            "{line:?}"
+        );
+        assert_eq!(
+            line.split('\0').nth(base_fields),
+            Some("origin"),
+            "{line:?}"
+        );
         // Not a format refusal: no retry, an error.
         let missing = base.join("not-a-repo");
         std::fs::create_dir_all(&missing).unwrap();
@@ -3832,6 +9157,134 @@ mod tests {
         );
     }
 
+    /// The split takes the longest configured remote followed by `/`, whatever the
+    /// list's order, and falls back to the first `/` (the rule Compare's
+    /// `splitRemoteDisplay` applies).
+    #[test]
+    fn split_remote_tracking_takes_the_longest_configured_remote() {
+        type Case<'a> = (&'a str, &'a [String], Option<(&'a str, &'a str)>);
+        let list = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        let slash_remote = list(&["origin", "team/fork"]);
+        let longer_first = list(&["team/fork", "team"]);
+        let shorter_first = list(&["team", "team/fork"]);
+        let only_slash = list(&["team/fork"]);
+        let cases: &[Case] = &[
+            ("origin/main", &slash_remote, Some(("origin", "main"))),
+            ("origin/feat/x", &slash_remote, Some(("origin", "feat/x"))),
+            ("team/fork/Feat", &slash_remote, Some(("team/fork", "Feat"))),
+            (
+                "team/fork/gd/session/abc",
+                &slash_remote,
+                Some(("team/fork", "gd/session/abc")),
+            ),
+            ("ghost/x/y", &slash_remote, Some(("ghost", "x/y"))),
+            ("team/fork/x", &shorter_first, Some(("team/fork", "x"))),
+            ("team/other", &shorter_first, Some(("team", "other"))),
+            ("team/fork/x", &longer_first, Some(("team/fork", "x"))),
+            ("team/other", &longer_first, Some(("team", "other"))),
+            ("team/fork", &only_slash, Some(("team", "fork"))),
+            ("lonely", &slash_remote, None),
+        ];
+        for (rest, remotes, want) in cases {
+            assert_eq!(
+                super::split_remote_tracking(rest, remotes),
+                *want,
+                "{rest} against {remotes:?}"
+            );
+        }
+    }
+
+    /// A remote whose name holds `/` lists its branches under its whole name, its
+    /// session branches keep their full `gd/session/*` name, and its symbolic HEAD
+    /// stays out of the list.
+    #[tokio::test]
+    async fn git_remote_branches_split_at_a_slash_named_remote() {
+        let (_base, base) = temp_base("remote-list-slash-remote");
+        let repo = base.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let repo_s = repo.to_string_lossy().into_owned();
+        init_repo(&repo_s, "r.txt").await;
+        run(&repo_s, &["remote", "add", "origin", &repo_s]).await;
+        run(&repo_s, &["remote", "add", "team/fork", &repo_s]).await;
+        for refname in [
+            "refs/remotes/origin/main",
+            "refs/remotes/team/fork/Feat",
+            "refs/remotes/team/fork/gd/session/abc",
+        ] {
+            run(&repo_s, &["update-ref", refname, "HEAD"]).await;
+        }
+        run(
+            &repo_s,
+            &[
+                "symbolic-ref",
+                "refs/remotes/team/fork/HEAD",
+                "refs/remotes/team/fork/Feat",
+            ],
+        )
+        .await;
+
+        let rows = super::git_remote_branches(repo_s.clone())
+            .await
+            .expect("list remote branches");
+        let mut pairs: Vec<(String, String)> =
+            rows.into_iter().map(|b| (b.remote, b.name)).collect();
+        pairs.sort();
+        assert_eq!(
+            pairs,
+            vec![
+                ("origin".to_string(), "main".to_string()),
+                ("team/fork".to_string(), "Feat".to_string()),
+                ("team/fork".to_string(), "gd/session/abc".to_string()),
+            ]
+        );
+    }
+
+    /// Each row carries its tracking ref's own commit id, on the wire as `tip`.
+    #[tokio::test]
+    async fn git_remote_branches_read_each_tip() {
+        let (_base, base) = temp_base("remote-list-tips");
+        let repo = base.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let repo_s = repo.to_string_lossy().into_owned();
+        init_repo(&repo_s, "r.txt").await;
+        run(&repo_s, &["remote", "add", "origin", &repo_s]).await;
+        run(&repo_s, &["update-ref", "refs/remotes/origin/a", "HEAD"]).await;
+        let first = run(&repo_s, &["rev-parse", "HEAD"])
+            .await
+            .trim()
+            .to_string();
+        run(&repo_s, &["commit", "-q", "--allow-empty", "-m", "second"]).await;
+        run(&repo_s, &["update-ref", "refs/remotes/origin/b", "HEAD"]).await;
+        let second = run(&repo_s, &["rev-parse", "HEAD"])
+            .await
+            .trim()
+            .to_string();
+        assert_ne!(first, second);
+
+        let rows = super::git_remote_branches(repo_s.clone())
+            .await
+            .expect("list remote branches");
+        let mut tips: Vec<(String, String)> = rows
+            .iter()
+            .map(|b| (b.name.clone(), b.tip.clone()))
+            .collect();
+        tips.sort();
+        assert_eq!(
+            tips,
+            vec![("a".into(), first), ("b".into(), second.clone())]
+        );
+        let row = rows.into_iter().find(|b| b.name == "b").unwrap();
+        assert_eq!(
+            serde_json::to_value(&row).unwrap(),
+            serde_json::json!({
+                "name": "b",
+                "remote": "origin",
+                "lastCommitDate": row.last_commit_date,
+                "tip": second,
+            })
+        );
+    }
+
     /// The tracking checkout starts from the remote-tracking ref itself: a tag named
     /// `origin/<branch>` makes the bare `origin/<branch>` ambiguous, and git refuses it.
     #[tokio::test]
@@ -3870,6 +9323,197 @@ mod tests {
             tracking_of(&repo_s, "landing").await,
             (Some("origin".into()), Some("refs/heads/landing".into()))
         );
+    }
+
+    fn branch_divergence_tuples(rows: &[super::BranchDivergence]) -> Vec<(String, u32, u32)> {
+        rows.iter()
+            .map(|d| (d.name.clone(), d.ahead, d.behind))
+            .collect()
+    }
+
+    #[test]
+    fn branch_divergence_parses_ahead_behind() {
+        let Some(rows) = super::parse_ahead_behind(
+            "base",
+            "refs/heads/x 3 5\n\nrefs/heads/base 7 9\nrefs/heads/feat/x 0 0\n",
+        ) else {
+            panic!("valid ahead/behind rows must parse");
+        };
+        assert_eq!(
+            branch_divergence_tuples(&rows),
+            vec![
+                ("x".to_string(), 3, 5),
+                ("base".to_string(), 0, 0),
+                ("feat/x".to_string(), 0, 0),
+            ]
+        );
+        assert!(super::parse_ahead_behind("base", "").is_some_and(|rows| rows.is_empty()));
+    }
+
+    #[test]
+    fn branch_divergence_preserves_non_ascii_whitespace_in_names() {
+        let Some(rows) = super::parse_ahead_behind(
+            "base",
+            "refs/heads/nb\u{a0}sp 3 5\nrefs/heads/tr\u{a0} 7 9\n",
+        ) else {
+            panic!("branch names with non-ASCII whitespace must parse");
+        };
+        assert_eq!(
+            branch_divergence_tuples(&rows),
+            vec![
+                ("nb\u{a0}sp".to_string(), 3, 5),
+                ("tr\u{a0}".to_string(), 7, 9)
+            ]
+        );
+    }
+
+    #[test]
+    fn branch_divergence_rejects_malformed_ahead_behind() {
+        for invalid in [
+            "refs/heads/x 3",
+            "refs/heads/x 3 5 extra",
+            "refs/heads/x 3 5 7",
+            "refs/heads/x nope 5",
+            "refs/heads/x 3 nope",
+            "refs/tags/x 3 5",
+            "refs/heads/ 3 5",
+            "refs/heads/x 4294967296 5",
+            "refs/heads/x 3 4294967296",
+            "refs/heads/base nope 5",
+        ] {
+            let stdout = format!("refs/heads/valid 1 2\n{invalid}\n");
+            assert!(
+                super::parse_ahead_behind("base", &stdout).is_none(),
+                "{invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn branch_divergence_parses_git_version() {
+        for (stdout, expected) in [
+            ("git version 2.51.1.windows.1\n", Some((2, 51))),
+            ("git version 2.39.5 (Apple Git-154)", Some((2, 39))),
+            ("git version 2.40.0.123.gabc", Some((2, 40))),
+            ("git version 2.41.0", Some((2, 41))),
+            ("", None),
+            ("not git", None),
+        ] {
+            assert_eq!(super::parse_git_version(stdout), expected, "{stdout}");
+        }
+    }
+
+    #[tokio::test]
+    async fn branch_divergence_single_spawn_matches_per_branch() -> super::AppResult<()> {
+        let (_dir, path) = temp_base("divergence-single-spawn");
+        let repo = path.to_string_lossy().into_owned();
+        init_repo(&repo, "r.txt").await;
+        run(&repo, &["branch", "-m", "base"]).await;
+        run(&repo, &["branch", "behind"]).await;
+        run(&repo, &["branch", "diverged"]).await;
+        run(&repo, &["commit", "--allow-empty", "-qm", "base one"]).await;
+        run(&repo, &["commit", "--allow-empty", "-qm", "base two"]).await;
+        run(&repo, &["branch", "at-tip"]).await;
+        run(&repo, &["switch", "-qc", "ahead"]).await;
+        run(&repo, &["commit", "--allow-empty", "-qm", "ahead work"]).await;
+        run(&repo, &["branch", "feat/x"]).await;
+        run(&repo, &["switch", "-q", "diverged"]).await;
+        run(&repo, &["commit", "--allow-empty", "-qm", "diverged work"]).await;
+
+        let expected = vec![
+            ("ahead".to_string(), 1, 0),
+            ("at-tip".to_string(), 0, 0),
+            ("base".to_string(), 0, 0),
+            ("behind".to_string(), 0, 2),
+            ("diverged".to_string(), 1, 2),
+            ("feat/x".to_string(), 1, 0),
+        ];
+        let base_rev = super::branch_first_rev(&repo, "base").await;
+        let fallback = super::divergence_per_branch(&repo, "base", &base_rev).await?;
+        let rows = super::git_branch_divergence(repo.clone(), "base".into()).await?;
+        assert_eq!(
+            branch_divergence_tuples(&rows),
+            branch_divergence_tuples(&fallback)
+        );
+        assert_eq!(branch_divergence_tuples(&fallback), expected);
+
+        if super::ahead_behind_supported().await {
+            let fast = super::divergence_single_spawn(&repo, "base", &base_rev).await?;
+            assert!(
+                fast.is_some(),
+                "supported git must use the single-spawn path"
+            );
+            if let Some(rows) = fast {
+                assert_eq!(branch_divergence_tuples(&rows), expected);
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn branch_divergence_unresolvable_base_falls_back_to_all_zero() -> super::AppResult<()> {
+        let (_dir, path) = temp_base("divergence-missing-base");
+        let repo = path.to_string_lossy().into_owned();
+        init_repo(&repo, "r.txt").await;
+        run(&repo, &["branch", "-m", "base"]).await;
+        run(&repo, &["branch", "sibling"]).await;
+
+        let base = "missing-base";
+        super::validate_ref_name(base)?;
+        let base_rev = super::branch_first_rev(&repo, base).await;
+        assert!(super::divergence_single_spawn(&repo, base, &base_rev)
+            .await?
+            .is_none());
+        let rows = super::git_branch_divergence(repo, base.into()).await?;
+        assert_eq!(
+            branch_divergence_tuples(&rows),
+            vec![("base".to_string(), 0, 0), ("sibling".to_string(), 0, 0)]
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn branch_divergence_percent_base_refuses_fast_path() -> super::AppResult<()> {
+        let (_dir, path) = temp_base("divergence-percent-base");
+        let repo = path.to_string_lossy().into_owned();
+        init_repo(&repo, "r.txt").await;
+        let base = "odd%base";
+        run(&repo, &["branch", "-m", base]).await;
+        run(&repo, &["branch", "sibling"]).await;
+        run(&repo, &["commit", "--allow-empty", "-qm", "base one"]).await;
+        run(&repo, &["commit", "--allow-empty", "-qm", "base two"]).await;
+        run(&repo, &["switch", "-q", "sibling"]).await;
+        run(&repo, &["commit", "--allow-empty", "-qm", "sibling work"]).await;
+
+        super::validate_ref_name(base)?;
+        let base_rev = super::branch_first_rev(&repo, base).await;
+        assert!(super::divergence_single_spawn(&repo, base, &base_rev)
+            .await?
+            .is_none());
+        let fallback = super::divergence_per_branch(&repo, base, &base_rev).await?;
+        let rows = super::git_branch_divergence(repo, base.into()).await?;
+        assert_eq!(
+            branch_divergence_tuples(&rows),
+            branch_divergence_tuples(&fallback)
+        );
+        assert_eq!(
+            branch_divergence_tuples(&fallback),
+            vec![
+                ("odd%base".to_string(), 0, 0),
+                ("sibling".to_string(), 1, 2)
+            ]
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn branch_divergence_empty_repo_reports_no_rows() -> super::AppResult<()> {
+        let (_dir, path) = temp_base("divergence-empty-repo");
+        let repo = path.to_string_lossy().into_owned();
+        run(&repo, &["init", "-q"]).await;
+        let rows = super::git_branch_divergence(repo, "base".into()).await?;
+        assert!(rows.is_empty());
+        Ok(())
     }
 
     /// Rows are named by the real branch and measured through its full ref, and the
@@ -3928,7 +9572,7 @@ mod tests {
         run_git(
             None,
             &["clone", "-q", "-o", "upstream", &src_s, &clone_s],
-            DEFAULT_TIMEOUT,
+            TEST_GIT_HANG_GUARD,
         )
         .await
         .expect("local clone succeeds");
@@ -4352,11 +9996,10 @@ mod tests {
             released.notify_one();
             out
         };
-        let (first, second) = tokio::time::timeout(Duration::from_secs(30), async {
-            tokio::join!(first, second)
-        })
-        .await
-        .expect("neither rename deadlocks");
+        let (first, second) =
+            tokio::time::timeout(TEST_GIT_HANG_GUARD, async { tokio::join!(first, second) })
+                .await
+                .expect("neither rename deadlocks");
         first.expect("a -> b succeeds");
         second.expect("b -> c succeeds once a -> b is done");
 
@@ -4497,11 +10140,9 @@ mod tests {
             (store_lock_free, written)
         };
         let (renamed, (store_lock_free, written)) =
-            tokio::time::timeout(Duration::from_secs(30), async {
-                tokio::join!(rename, writer)
-            })
-            .await
-            .expect("neither side hangs");
+            tokio::time::timeout(TEST_GIT_HANG_GUARD, async { tokio::join!(rename, writer) })
+                .await
+                .expect("neither side hangs");
         renamed.expect("the rename succeeds");
         assert!(
             store_lock_free,
@@ -4665,7 +10306,7 @@ mod tests {
             .expect("the marker mints");
         drop(held);
 
-        let err = tokio::time::timeout(Duration::from_secs(30), rename)
+        let err = tokio::time::timeout(TEST_GIT_HANG_GUARD, rename)
             .await
             .expect("the rename settles once the lock is free")
             .expect_err("an update that started during the wait refuses the rename");
@@ -4695,17 +10336,37 @@ mod tests {
         let remote_s = base.join("remote").to_string_lossy().into_owned();
         run_git(
             None,
-            &["init", "-q", "--bare", "-b", "main", &remote_s],
-            DEFAULT_TIMEOUT,
+            &[
+                "-c",
+                "init.defaultRefFormat=files",
+                "init",
+                "-q",
+                "--bare",
+                "-b",
+                "main",
+                &remote_s,
+            ],
+            TEST_GIT_HANG_GUARD,
         )
         .await
         .expect("init bare remote");
 
         let server = base.join("server");
         let server_s = server.to_string_lossy().into_owned();
-        run_git(None, &["clone", "-q", &remote_s, &server_s], DEFAULT_TIMEOUT)
-            .await
-            .expect("clone server");
+        run_git(
+            None,
+            &[
+                "-c",
+                "init.defaultRefFormat=files",
+                "clone",
+                "-q",
+                &remote_s,
+                &server_s,
+            ],
+            TEST_GIT_HANG_GUARD,
+        )
+        .await
+        .expect("clone server");
         run(&server_s, &["config", "user.email", "t@t.local"]).await;
         run(&server_s, &["config", "user.name", "T"]).await;
         std::fs::write(server.join("seed.txt"), "seed\n").unwrap();
@@ -4716,9 +10377,20 @@ mod tests {
         let local = base.join("local");
         let local_s = local.to_string_lossy().into_owned();
         run(&remote_s, &["symbolic-ref", "HEAD", "refs/heads/main"]).await;
-        run_git(None, &["clone", "-q", &remote_s, &local_s], DEFAULT_TIMEOUT)
-            .await
-            .expect("clone local");
+        run_git(
+            None,
+            &[
+                "-c",
+                "init.defaultRefFormat=files",
+                "clone",
+                "-q",
+                &remote_s,
+                &local_s,
+            ],
+            TEST_GIT_HANG_GUARD,
+        )
+        .await
+        .expect("clone local");
         run(&local_s, &["config", "user.email", "t@t.local"]).await;
         run(&local_s, &["config", "user.name", "T"]).await;
         run(&local_s, &["switch", "-qc", "feature"]).await;
@@ -5223,7 +10895,7 @@ mod tests {
         let (repo_s, _fork, target) = diverged_local_upstream(&base, branch, up, 1).await;
         let wt_s = base.join("wt").to_string_lossy().into_owned();
         run(&repo_s, &["worktree", "add", "-q", &wt_s, branch]).await;
-        let rebase = run_git_raw(Some(&wt_s), &["rebase", up], DEFAULT_TIMEOUT)
+        let rebase = run_git_raw(Some(&wt_s), &["rebase", up], TEST_GIT_HANG_GUARD)
             .await
             .unwrap();
         assert_ne!(
@@ -5331,7 +11003,7 @@ mod tests {
         let rebase = run_git_raw(
             Some(&wt_s),
             &["rebase", "--update-refs", up],
-            DEFAULT_TIMEOUT,
+            TEST_GIT_HANG_GUARD,
         )
         .await
         .unwrap();
@@ -5369,7 +11041,7 @@ mod tests {
         let (branch, up) = ("feature-rebasing-here", "up-rebasing-here");
         let (repo_s, _fork, target) = diverged_local_upstream(&base, branch, up, 1).await;
         run(&repo_s, &["switch", "-q", branch]).await;
-        let rebase = run_git_raw(Some(&repo_s), &["rebase", up], DEFAULT_TIMEOUT)
+        let rebase = run_git_raw(Some(&repo_s), &["rebase", up], TEST_GIT_HANG_GUARD)
             .await
             .unwrap();
         assert_ne!(
@@ -5510,7 +11182,7 @@ mod tests {
         let _ = run_git(
             Some(&local_s),
             &["worktree", "remove", "--force", &wt_s],
-            DEFAULT_TIMEOUT,
+            TEST_GIT_HANG_GUARD,
         )
         .await;
     }
@@ -5658,9 +11330,13 @@ mod tests {
     async fn delete_remote_branch_refuses_the_default_shadowed_by_a_tag() {
         let (_base, base) = temp_base("delete-remote-default-tag-shadow");
         let remote_s = base.join("remote").to_string_lossy().into_owned();
-        run_git(None, &["init", "-q", "--bare", &remote_s], DEFAULT_TIMEOUT)
-            .await
-            .expect("init bare remote");
+        run_git(
+            None,
+            &["init", "-q", "--bare", &remote_s],
+            TEST_GIT_HANG_GUARD,
+        )
+        .await
+        .expect("init bare remote");
         let repo = base.join("repo");
         std::fs::create_dir_all(&repo).unwrap();
         let repo_s = repo.to_string_lossy().into_owned();
@@ -5699,9 +11375,13 @@ mod tests {
     async fn delete_remote_branch_preserves_a_same_named_tag() {
         let (_base, base) = temp_base("delete-remote-twin");
         let remote_s = base.join("remote").to_string_lossy().into_owned();
-        run_git(None, &["init", "-q", "--bare", &remote_s], DEFAULT_TIMEOUT)
-            .await
-            .unwrap();
+        run_git(
+            None,
+            &["init", "-q", "--bare", &remote_s],
+            TEST_GIT_HANG_GUARD,
+        )
+        .await
+        .unwrap();
         let repo = base.join("repo");
         std::fs::create_dir_all(&repo).unwrap();
         let repo_s = repo.to_string_lossy().into_owned();
@@ -5732,9 +11412,13 @@ mod tests {
     async fn delete_remote_branch_preserves_a_tag_when_branch_is_already_gone() {
         let (_base, base) = temp_base("delete-remote-solo");
         let remote_s = base.join("remote").to_string_lossy().into_owned();
-        run_git(None, &["init", "-q", "--bare", &remote_s], DEFAULT_TIMEOUT)
-            .await
-            .unwrap();
+        run_git(
+            None,
+            &["init", "-q", "--bare", &remote_s],
+            TEST_GIT_HANG_GUARD,
+        )
+        .await
+        .unwrap();
         let repo = base.join("repo");
         std::fs::create_dir_all(&repo).unwrap();
         let repo_s = repo.to_string_lossy().into_owned();
@@ -6109,7 +11793,7 @@ mod tests {
         let head = run_git_raw(
             Some(&repo_s),
             &["rev-parse", "--verify", "-q", "HEAD"],
-            DEFAULT_TIMEOUT,
+            TEST_GIT_HANG_GUARD,
         )
         .await
         .unwrap();
@@ -6191,10 +11875,7 @@ mod tests {
             "a refused update leaves the branch exactly where it was"
         );
         let list = run(&repo_s, &["worktree", "list", "--porcelain"]).await;
-        assert!(
-            !list.contains("stale-pin-wt"),
-            "the throwaway worktree is unregistered: {list}"
-        );
+        assert_worktree_unregistered(&list, &repo, "stale-pin-wt");
         assert!(!tmp.exists(), "and its directory is gone");
     }
 
@@ -6260,6 +11941,78 @@ mod tests {
             repo.join("base.txt").exists(),
             "the base branch's work is merged in"
         );
+    }
+
+    /// An in-place update that brings nothing in says so, whatever `merge.ff` says,
+    /// and leaves HEAD where it was.
+    #[tokio::test]
+    async fn update_in_place_reports_up_to_date_when_nothing_is_merged() {
+        for ff in ["true", "false"] {
+            let (_guard, _repo, repo_s, main) = diverged_repo("update-in-place-current").await;
+            run(&repo_s, &["config", "merge.ff", ff]).await;
+            run(&repo_s, &["branch", "older", &format!("{main}~1")]).await;
+            let before = run(&repo_s, &["rev-parse", "HEAD"]).await;
+
+            let state = AppState::default();
+            let outcome =
+                update_branch_from(&state, &repo_s, &main, "older", &HashSet::new(), None)
+                    .await
+                    .expect("an in-place update of a current branch succeeds");
+            assert_eq!(outcome.outcome, "up-to-date", "merge.ff={ff}");
+            assert_eq!(
+                run(&repo_s, &["rev-parse", "HEAD"]).await,
+                before,
+                "merge.ff={ff}: no commit is made"
+            );
+        }
+    }
+
+    /// A current branch strictly behind `base` reports what git did: a fast-forward
+    /// under `merge.ff=true`, a merge commit under `merge.ff=false`.
+    #[tokio::test]
+    async fn update_in_place_reports_the_fast_forward_or_merge_git_made() {
+        for (ff, expected) in [("true", "fast-forward"), ("false", "merge")] {
+            let (_guard, _repo, repo_s, main) = diverged_repo("update-in-place-behind").await;
+            run(&repo_s, &["config", "merge.ff", ff]).await;
+            let base_tip = run(&repo_s, &["rev-parse", "HEAD"])
+                .await
+                .trim()
+                .to_string();
+            run(&repo_s, &["switch", "-qc", "behind", &format!("{main}~1")]).await;
+
+            let state = AppState::default();
+            let outcome =
+                update_branch_from(&state, &repo_s, "behind", &main, &HashSet::new(), None)
+                    .await
+                    .expect("an in-place update of a current branch succeeds");
+            assert_eq!(outcome.outcome, expected, "merge.ff={ff}");
+            let head = run(&repo_s, &["rev-parse", "HEAD"])
+                .await
+                .trim()
+                .to_string();
+            if expected == "fast-forward" {
+                assert_eq!(head, base_tip, "the branch sits on base's tip");
+            } else {
+                assert_ne!(head, base_tip, "git made a merge commit");
+                assert_eq!(
+                    run(&repo_s, &["rev-parse", "HEAD^2"]).await.trim(),
+                    base_tip,
+                    "whose second parent is base's tip"
+                );
+            }
+        }
+    }
+
+    /// Only two successful reads may claim "up-to-date" or "fast-forward".
+    #[test]
+    fn update_in_place_outcome_keeps_merge_on_a_failed_read() {
+        use super::in_place_outcome as outcome;
+        assert_eq!(outcome(Some("a"), Some("a"), Some("b")), "up-to-date");
+        assert_eq!(outcome(Some("a"), Some("b"), Some("b")), "fast-forward");
+        assert_eq!(outcome(Some("a"), Some("c"), Some("b")), "merge");
+        assert_eq!(outcome(None, Some("a"), Some("a")), "merge");
+        assert_eq!(outcome(Some("a"), None, None), "merge");
+        assert_eq!(outcome(Some("a"), Some("b"), None), "merge");
     }
 
     /// The up-to-date probe: a base tag that IS an ancestor of the branch must not
@@ -6674,10 +12427,7 @@ mod tests {
             "the abort leaves the branch exactly where it was"
         );
         let list = run(&repo_s, &["worktree", "list", "--porcelain"]).await;
-        assert!(
-            !list.contains("conflict-wt"),
-            "the throwaway worktree is unregistered: {list}"
-        );
+        assert_worktree_unregistered(&list, &repo, "conflict-wt");
         assert!(!tmp.exists(), "and its directory is gone");
     }
 
@@ -6760,10 +12510,7 @@ mod tests {
             "the abort leaves the branch exactly where it was"
         );
         let list = run(&repo_s, &["worktree", "list", "--porcelain"]).await;
-        assert!(
-            !list.contains("declined-hook-wt"),
-            "the throwaway worktree is unregistered: {list}"
-        );
+        assert_worktree_unregistered(&list, &repo, "declined-hook-wt");
         assert!(!tmp.exists(), "and its directory is gone");
     }
 
@@ -6887,10 +12634,7 @@ mod tests {
             "a refused update leaves the branch exactly where it was"
         );
         let list = run(&repo_s, &["worktree", "list", "--porcelain"]).await;
-        assert!(
-            !list.contains("moved-base-wt"),
-            "the throwaway worktree is unregistered: {list}"
-        );
+        assert_worktree_unregistered(&list, &repo, "moved-base-wt");
         assert!(!tmp.exists(), "and its directory is gone");
     }
 
@@ -6946,10 +12690,7 @@ mod tests {
             "a refused update leaves the branch exactly where it was"
         );
         let list = run(&repo_s, &["worktree", "list", "--porcelain"]).await;
-        assert!(
-            !list.contains("deleted-base-wt"),
-            "the throwaway worktree is unregistered: {list}"
-        );
+        assert_worktree_unregistered(&list, &repo, "deleted-base-wt");
         assert!(!tmp.exists(), "and its directory is gone");
     }
 
@@ -7010,7 +12751,7 @@ mod tests {
         let reachable = run_git_raw(
             Some(&repo_s),
             &["merge-base", "--is-ancestor", &moved_base, &merged_tip],
-            DEFAULT_TIMEOUT,
+            TEST_GIT_HANG_GUARD,
         )
         .await
         .unwrap();
@@ -7072,7 +12813,7 @@ mod tests {
         let reachable = run_git_raw(
             Some(&repo_s),
             &["merge-base", "--is-ancestor", &pinned_base, &merged_tip],
-            DEFAULT_TIMEOUT,
+            TEST_GIT_HANG_GUARD,
         )
         .await
         .unwrap();
@@ -7399,12 +13140,15 @@ mod tests {
         let root = Some("c:/app/wts");
         assert!(is_session_holder(r"c:\s\one", "topic", &registry, None));
         assert!(is_session_holder("C:/x", "gd/session/x", &none, None));
+        assert!(is_session_holder("C:/x", "GD/Session/x", &none, None));
+        assert!(!is_session_holder("C:/x", "wip/gd/session/x", &none, None));
+        assert!(!is_session_holder("C:/x", "gd/session", &none, None));
         assert!(is_session_holder("C:/App/wts/h/wt", "topic", &none, root));
         assert!(!is_session_holder("C:/App/wtsx/wt", "topic", &none, root));
         assert!(!is_session_holder("C:/x", "topic", &none, root));
     }
 
-    /// A branch that took in the base between the first read and the holder's lock says
+    /// A holder that merged the base and committed between the first read and its lock says
     /// "up-to-date", not git's no-op dressed as an update. Driven through the holder arm
     /// directly, since the outer read would already answer it.
     #[tokio::test]
@@ -7430,6 +13174,43 @@ mod tests {
             assert_eq!(outcome.holder.as_deref(), Some(porcelain.as_str()));
         }
         assert_eq!(tip(&repo_s, "held-current").await, held_tip);
+    }
+
+    /// A holder that committed between the first read and its lock takes the merge into
+    /// its HEAD as it now stands, so that commit is kept under the result. Driven through
+    /// the holder arm directly, as the first read's tip is not passed down.
+    #[tokio::test]
+    async fn a_holder_that_committed_after_the_first_read_takes_the_merge() {
+        let (_guard, repo_s, main, holder, porcelain) =
+            held_branch_repo("held-committed", "held-committed").await;
+        commit_file(&repo_s, "base.txt", "base\n").await;
+        let base_sha = tip(&repo_s, &main).await;
+        commit_file(&holder, "later.txt", "later\n").await;
+        let committed = tip(&repo_s, "held-committed").await;
+
+        let outcome = update_in_holder(
+            &AppState::default(),
+            &porcelain,
+            "held-committed",
+            &main,
+            &base_sha,
+            HolderMerge::Merge { subject: None },
+        )
+        .await
+        .expect("a holder that moved on its own branch is merged into");
+        assert_eq!(outcome.outcome, "merge");
+        let merged = tip(&repo_s, "held-committed").await;
+        for kept in [&committed, &base_sha] {
+            let ancestor = run_git_raw(
+                Some(&repo_s),
+                &["merge-base", "--is-ancestor", kept, &merged],
+                TEST_GIT_HANG_GUARD,
+            )
+            .await
+            .unwrap();
+            assert_eq!(ancestor.code, 0, "{kept} is under the result {merged}");
+        }
+        assert_eq!(run(&holder, &["rev-parse", "HEAD"]).await.trim(), merged);
     }
 
     /// A holder paused mid-merge is refused by name and left paused.
@@ -7881,7 +13662,11 @@ mod tests {
         )
         .await
         .unwrap_err();
-        expect_branch_held(&err, "moved", &porcelain, "held-moved");
+        let message = expect_branch_held(&err, "moved", &porcelain, "held-moved");
+        assert!(
+            message.contains("switched away from held-moved"),
+            "{message}"
+        );
         assert_eq!(tip(&repo_s, "held-moved").await, held_tip);
         assert_eq!(
             run(&holder, &["symbolic-ref", "HEAD"]).await.trim(),
@@ -7968,7 +13753,7 @@ mod tests {
 
         let state = AppState::default();
         let expected = marker::branch_update_refusal(branch).to_string();
-        let deleted = git_delete_branch_core(&state, repo_s.clone(), branch.into())
+        let deleted = git_delete_branch_core(&state, repo_s.clone(), branch.into(), None)
             .await
             .expect_err("a delete during the pre-add window is refused");
         assert_eq!(deleted.to_string(), expected);
@@ -8140,7 +13925,7 @@ mod tests {
         let bare = root.join("gd-update-premarker");
         let bare_s = bare.to_string_lossy().into_owned();
         run(&repo_s, &["worktree", "add", "--quiet", &bare_s, branch]).await;
-        let err = git_delete_branch_core(&state, repo_s.clone(), branch.into())
+        let err = git_delete_branch_core(&state, repo_s.clone(), branch.into(), None)
             .await
             .expect_err("a markerless holder still blocks the delete");
         assert!(
@@ -8163,7 +13948,7 @@ mod tests {
         run(&repo_s, &["worktree", "add", "--quiet", &dead_s, branch]).await;
         marker::write_released_marker(&root, "gd-update-crashed", branch);
 
-        git_delete_branch_core(&state, repo_s.clone(), branch.into())
+        git_delete_branch_core(&state, repo_s.clone(), branch.into(), None)
             .await
             .expect("a released holder is cleared and the delete proceeds");
         assert!(!dead.exists(), "the orphaned checkout was removed");
@@ -8178,7 +13963,7 @@ mod tests {
 
     async fn archived_flag(repo: &str, branch: &str) -> Option<String> {
         let key = format!("branch.{branch}.gitdesktopArchived");
-        let out = run_git_raw(Some(repo), &["config", "--get", &key], DEFAULT_TIMEOUT)
+        let out = run_git_raw(Some(repo), &["config", "--get", &key], TEST_GIT_HANG_GUARD)
             .await
             .unwrap();
         (out.code == 0).then(|| out.stdout_lossy().trim().to_string())
@@ -8348,7 +14133,7 @@ mod tests {
         run_git_raw(
             Some(repo),
             &["config", "--get-regexp", &pattern],
-            DEFAULT_TIMEOUT,
+            TEST_GIT_HANG_GUARD,
         )
         .await
         .unwrap()
@@ -8362,9 +14147,11 @@ mod tests {
             .is_empty()
     }
 
-    /// The premise every repair below rests on (git 2.51.1): each command finishes
-    /// its ref change BEFORE losing `.git/config.lock`, so re-running it is never the
-    /// fix. `branch -D` even exits 0. A git that changes any shape fails here first.
+    /// The premise the rename and tracking repairs rest on (git 2.51.1): each command
+    /// finishes its ref change BEFORE losing `.git/config.lock`, so re-running it is
+    /// never the fix. The `branch -D` row (it even exits 0) is a git-behaviour canary
+    /// only: no production path runs `branch -D`. A git that changes any shape fails
+    /// here first.
     #[tokio::test]
     async fn git_lands_the_ref_change_before_losing_the_config_lock() {
         let (_base, repo, repo_s) =
@@ -8379,7 +14166,7 @@ mod tests {
         let raw = |args: &'static [&'static str]| {
             let repo_s = repo_s.clone();
             async move {
-                run_git_raw(Some(&repo_s), args, DEFAULT_TIMEOUT)
+                run_git_raw(Some(&repo_s), args, TEST_GIT_HANG_GUARD)
                     .await
                     .unwrap()
             }
@@ -8411,7 +14198,13 @@ mod tests {
         let head = run(&repo_s, &["symbolic-ref", "HEAD"]).await;
         let cases: [(&'static [&'static str], &str); 3] = [
             (
-                &["switch", "--track", "origin/shape-remote"],
+                &[
+                    "switch",
+                    "--track",
+                    "-c",
+                    "shape-remote",
+                    "origin/shape-remote",
+                ],
                 "shape-remote",
             ),
             (
@@ -8449,10 +14242,10 @@ mod tests {
         std::fs::remove_file(&lock).unwrap();
     }
 
-    /// The exit-0 loss is repaired: the ref AND its `branch.<name>` section are gone,
-    /// with the repair's one retry riding out a lock still held on its first attempt.
+    /// The ref delete leaves `.git/config` alone, and the `branch.<name>` section drop
+    /// rides out a held config lock through the repair's retry: both are gone.
     #[tokio::test]
-    async fn a_delete_that_loses_the_config_lock_still_drops_the_branch_settings() {
+    async fn a_delete_under_a_held_config_lock_still_drops_the_branch_settings() {
         let branch = "cfg-lock-delete";
         let (_base, repo, repo_s) =
             repo_with_branch_settings("cfg-lock-delete", branch, "unused").await;
@@ -8463,7 +14256,7 @@ mod tests {
         CONFIG_WRITE_ATTEMPT_HOOK
             .scope(
                 hook,
-                git_delete_branch_core(&state, repo_s.clone(), branch.into()),
+                git_delete_branch_core(&state, repo_s.clone(), branch.into(), None),
             )
             .await
             .expect("the delete succeeds");
@@ -8474,6 +14267,3730 @@ mod tests {
             "no stale section"
         );
         assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    /// A repo on its default branch with `feat` at the seed commit carrying an upstream
+    /// and the Keep local mark, and `main_tip` one commit past it on the checked-out
+    /// branch. Reflogs are pinned on, so a global `core.logAllRefUpdates` can't hide one.
+    /// Returns (guard, repo, feat's tip, the checked-out branch's tip).
+    async fn delete_fixture(tag: &str) -> (tempfile::TempDir, String, String, String) {
+        let (guard, base) = temp_base(tag);
+        let repo = base.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let repo_s = repo.to_string_lossy().into_owned();
+        init_repo(&repo_s, "a.txt").await;
+        run(&repo_s, &["config", "core.logAllRefUpdates", "true"]).await;
+        run(&repo_s, &["branch", "feat"]).await;
+        for (key, value) in [
+            ("remote", "origin"),
+            ("merge", "refs/heads/feat"),
+            ("gitdesktopLocalOnly", "true"),
+        ] {
+            run(&repo_s, &["config", &format!("branch.feat.{key}"), value]).await;
+        }
+        std::fs::write(repo.join("a.txt"), "next\n").unwrap();
+        run(&repo_s, &["commit", "-qam", "next"]).await;
+        let feat = full_ref_tip(&repo_s, "refs/heads/feat").await.unwrap();
+        let head = full_ref_tip(&repo_s, "HEAD").await.unwrap();
+        (guard, repo_s, feat, head)
+    }
+
+    async fn full_ref_tip(repo: &str, rev: &str) -> Option<String> {
+        let out = run_git_raw(
+            Some(repo),
+            &["rev-parse", "--verify", "--quiet", rev],
+            TEST_GIT_HANG_GUARD,
+        )
+        .await
+        .unwrap();
+        (out.code == 0).then(|| out.stdout_lossy().trim().to_string())
+    }
+
+    async fn reflog_exists(repo: &str, full_ref: &str) -> bool {
+        run_git_raw(
+            Some(repo),
+            &["reflog", "exists", full_ref],
+            TEST_GIT_HANG_GUARD,
+        )
+        .await
+        .unwrap()
+        .code
+            == 0
+    }
+
+    async fn delete(
+        state: &AppState,
+        repo: &str,
+        name: &str,
+        pin: Option<&str>,
+    ) -> Result<DeleteBranchOutcome, AppError> {
+        git_delete_branch_core(state, repo.into(), name.into(), pin.map(str::to_string)).await
+    }
+
+    /// A hook that runs `git <args>` in `repo` once, at `at`.
+    fn git_at_phase(at: DeletePhase, repo: &str, args: &[&str]) -> DeletePhaseHook {
+        let repo = repo.to_string();
+        let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+        Arc::new(move |phase| {
+            let (repo, args) = (repo.clone(), args.clone());
+            Box::pin(async move {
+                if phase == at {
+                    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+                    run(&repo, &args).await;
+                }
+            })
+        })
+    }
+
+    #[tokio::test]
+    async fn delete_branch_returns_the_tip_and_drops_ref_reflog_and_settings() {
+        let (_g, repo, feat, _head) = delete_fixture("del-plain").await;
+        assert!(
+            reflog_exists(&repo, "refs/heads/feat").await,
+            "fixture sanity"
+        );
+        assert!(
+            !branch_section(&repo, "feat").await.is_empty(),
+            "fixture sanity"
+        );
+
+        let outcome = delete(&AppState::default(), &repo, "feat", None).await;
+        assert_eq!(
+            outcome.unwrap(),
+            DeleteBranchOutcome::Deleted {
+                tip: feat,
+                kept_local: true,
+                upstream: None,
+            }
+        );
+        assert_eq!(full_ref_tip(&repo, "refs/heads/feat").await, None);
+        assert!(!reflog_exists(&repo, "refs/heads/feat").await);
+        assert_eq!(branch_section(&repo, "feat").await, "");
+    }
+
+    #[tokio::test]
+    async fn delete_branch_with_a_matching_pin_deletes_in_either_letter_case() {
+        let (_g, repo, feat, _head) = delete_fixture("del-pin-match").await;
+        run(&repo, &["branch", "feat-upper", "feat"]).await;
+        let state = AppState::default();
+
+        let outcome = delete(&state, &repo, "feat", Some(&feat)).await;
+        assert_eq!(
+            outcome.unwrap(),
+            DeleteBranchOutcome::Deleted {
+                tip: feat.clone(),
+                kept_local: true,
+                upstream: None,
+            }
+        );
+        let outcome = delete(&state, &repo, "feat-upper", Some(&feat.to_uppercase())).await;
+        assert_eq!(
+            outcome.unwrap(),
+            DeleteBranchOutcome::Deleted {
+                tip: feat.clone(),
+                kept_local: false,
+                upstream: None,
+            }
+        );
+        assert_eq!(full_ref_tip(&repo, "refs/heads/feat").await, None);
+        assert_eq!(full_ref_tip(&repo, "refs/heads/feat-upper").await, None);
+    }
+
+    /// The branch is one commit past the pin: nothing is deleted, and the outcome names
+    /// both commits.
+    #[tokio::test]
+    async fn delete_branch_with_a_stale_pin_deletes_nothing() {
+        let (_g, repo, feat, head) = delete_fixture("del-pin-stale").await;
+        run(&repo, &["branch", "-f", "feat", &head]).await;
+
+        let outcome = delete(&AppState::default(), &repo, "feat", Some(&feat)).await;
+        assert_eq!(
+            outcome.unwrap(),
+            DeleteBranchOutcome::TipMoved {
+                expected: feat,
+                actual: head.clone()
+            }
+        );
+        assert_eq!(full_ref_tip(&repo, "refs/heads/feat").await, Some(head));
+        assert!(reflog_exists(&repo, "refs/heads/feat").await);
+        assert!(!branch_section(&repo, "feat").await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn delete_branch_refuses_a_pin_that_is_not_a_full_id() {
+        let (_g, repo, feat, _head) = delete_fixture("del-pin-bad").await;
+        let state = AppState::default();
+        for pin in [&feat[..12], "", &"g".repeat(40)] {
+            let err = delete(&state, &repo, "feat", Some(pin)).await.unwrap_err();
+            assert!(
+                matches!(&err, AppError::InvalidArgument(m) if m.contains("full commit id")),
+                "{pin:?}: {err:?}"
+            );
+        }
+        assert_eq!(full_ref_tip(&repo, "refs/heads/feat").await, Some(feat));
+    }
+
+    /// A rev expression over a real branch resolves under `refs/heads/` to another
+    /// commit, so it is refused as a branch name, pinned or not, and nothing is deleted.
+    #[tokio::test]
+    async fn delete_branch_refuses_a_rev_expression_name() {
+        let (_g, repo, _feat, head) = delete_fixture("del-rev-name").await;
+        // One commit past its first tip, so `feat~1`, `feat^` and `feat@{1}` all resolve.
+        run(&repo, &["branch", "-f", "feat", &head]).await;
+        let state = AppState::default();
+        for name in ["feat~1", "feat^", "feat@{1}", "feat..HEAD"] {
+            for pin in [Some(head.as_str()), None] {
+                let err = delete(&state, &repo, name, pin).await.unwrap_err();
+                assert!(
+                    matches!(&err, AppError::InvalidArgument(m) if *m == format!("invalid branch name: {name}")),
+                    "{name} pin={pin:?}: {err:?}"
+                );
+            }
+        }
+        assert_eq!(full_ref_tip(&repo, "refs/heads/feat").await, Some(head));
+    }
+
+    #[tokio::test]
+    async fn delete_branch_of_a_missing_branch_is_git_not_found() {
+        let (_g, repo, _feat, _head) = delete_fixture("del-missing").await;
+        let err = delete(&AppState::default(), &repo, "nope", None)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, AppError::Git { code: 1, stderr } if stderr == "error: branch 'nope' not found"),
+            "{err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn delete_branch_compares_and_deletes_a_packed_ref() {
+        let (_g, repo, feat, head) = delete_fixture("del-packed").await;
+        run(&repo, &["pack-refs", "--all"]).await;
+        let state = AppState::default();
+
+        let outcome = delete(&state, &repo, "feat", Some(&head)).await;
+        assert_eq!(
+            outcome.unwrap(),
+            DeleteBranchOutcome::TipMoved {
+                expected: head,
+                actual: feat.clone()
+            }
+        );
+        assert_eq!(
+            full_ref_tip(&repo, "refs/heads/feat").await,
+            Some(feat.clone())
+        );
+        let outcome = delete(&state, &repo, "feat", Some(&feat)).await;
+        assert_eq!(
+            outcome.unwrap(),
+            DeleteBranchOutcome::Deleted {
+                tip: feat,
+                kept_local: true,
+                upstream: None,
+            }
+        );
+        assert_eq!(full_ref_tip(&repo, "refs/heads/feat").await, None);
+    }
+
+    /// A tag named like the branch, at another commit, neither answers the tip read nor
+    /// goes with the branch.
+    #[tokio::test]
+    async fn delete_branch_leaves_a_same_named_tag() {
+        let (_g, repo, feat, head) = delete_fixture("del-tag").await;
+        run(&repo, &["tag", "feat", &head]).await;
+
+        let outcome = delete(&AppState::default(), &repo, "feat", None).await;
+        assert_eq!(
+            outcome.unwrap(),
+            DeleteBranchOutcome::Deleted {
+                tip: feat,
+                kept_local: true,
+                upstream: None,
+            }
+        );
+        assert_eq!(full_ref_tip(&repo, "refs/heads/feat").await, None);
+        assert_eq!(full_ref_tip(&repo, "refs/tags/feat").await, Some(head));
+    }
+
+    #[tokio::test]
+    async fn delete_branch_of_a_symbolic_ref_deletes_the_alias_only() {
+        let (_g, repo, feat, _head) = delete_fixture("del-symref").await;
+        run(
+            &repo,
+            &["symbolic-ref", "refs/heads/alias", "refs/heads/feat"],
+        )
+        .await;
+
+        let outcome = delete(&AppState::default(), &repo, "alias", None).await;
+        assert_eq!(
+            outcome.unwrap(),
+            DeleteBranchOutcome::Deleted {
+                tip: feat.clone(),
+                kept_local: false,
+                upstream: None,
+            }
+        );
+        assert_eq!(full_ref_tip(&repo, "refs/heads/alias").await, None);
+        assert_eq!(full_ref_tip(&repo, "refs/heads/feat").await, Some(feat));
+    }
+
+    #[test]
+    fn exact_ref_field_reads_only_the_line_naming_the_ref() {
+        let full_ref = "refs/heads/feat";
+        assert_eq!(
+            exact_ref_field("refs/heads/feat\0abc\n", full_ref),
+            Some("abc")
+        );
+        assert_eq!(
+            exact_ref_field("refs/heads/feat/sub\0abc\nrefs/heads/feat\0def\n", full_ref),
+            Some("def")
+        );
+        for other in [
+            "refs/heads/feat/sub\0abc\n",
+            "refs/heads/Feat\0abc\n",
+            "refs/heads/feature\0abc\n",
+            "",
+        ] {
+            assert_eq!(exact_ref_field(other, full_ref), None, "{other:?}");
+        }
+        assert_eq!(exact_ref_field("refs/heads/feat\0\n", full_ref), Some(""));
+        assert_eq!(exact_ref_field("refs/heads/feat\n", full_ref), Some(""));
+    }
+
+    /// A loose ref file answers for any spelling on a case-insensitive filesystem; the
+    /// exact read does not, so a case variant is not found, pinned or not, and the real
+    /// branch, its ref file and HEAD are untouched. On a case-sensitive filesystem this
+    /// is a passing control.
+    #[tokio::test]
+    async fn delete_branch_reads_a_case_variant_as_not_found() {
+        let (_g, repo, feat, head) = delete_fixture("del-case-variant").await;
+        let current = current_branch_name(&repo).await.unwrap().unwrap();
+        let head_ref = run(&repo, &["symbolic-ref", "HEAD"]).await;
+        let heads = std::path::Path::new(&repo)
+            .join(".git")
+            .join("refs")
+            .join("heads");
+        assert!(heads.join(&current).is_file() && heads.join("feat").is_file());
+        let state = AppState::default();
+
+        let current_variant = current.to_uppercase();
+        for (variant, pin) in [
+            (current_variant.as_str(), None),
+            (current_variant.as_str(), Some(head.as_str())),
+            ("FEAT", None),
+            ("FEAT", Some(feat.as_str())),
+        ] {
+            let err = delete(&state, &repo, variant, pin).await.unwrap_err();
+            let expected = format!("error: branch '{variant}' not found");
+            assert!(
+                matches!(&err, AppError::Git { code: 1, stderr } if *stderr == expected),
+                "{variant} pinned {pin:?}: {err:?}"
+            );
+        }
+        assert_eq!(run(&repo, &["symbolic-ref", "HEAD"]).await, head_ref);
+        assert_eq!(full_ref_tip(&repo, "HEAD").await, Some(head));
+        assert_eq!(full_ref_tip(&repo, "refs/heads/feat").await, Some(feat));
+        assert!(heads.join(&current).is_file() && heads.join("feat").is_file());
+    }
+
+    /// git's ref-search fallback resolves `refs/heads/feat2` through
+    /// `refs/heads/refs/heads/feat2` or `refs/tags/refs/heads/feat2`; the exact read
+    /// never does, so the pinned delete answers not found, never a moved tip.
+    #[tokio::test]
+    async fn delete_branch_never_reads_a_ref_search_fallback() {
+        for fallback in ["refs/heads/refs/heads/feat2", "refs/tags/refs/heads/feat2"] {
+            let (_g, repo, seed, head) = delete_fixture("del-fallback").await;
+            run(&repo, &["update-ref", fallback, "HEAD"]).await;
+            assert_eq!(
+                full_ref_tip(&repo, "refs/heads/feat2").await,
+                Some(head.clone()),
+                "fixture sanity: rev-parse takes the fallback"
+            );
+
+            let err = delete(&AppState::default(), &repo, "feat2", Some(&seed))
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(&err, AppError::Git { code: 1, stderr }
+                    if stderr == "error: branch 'feat2' not found"),
+                "{fallback}: {err:?}"
+            );
+            assert_eq!(full_ref_tip(&repo, fallback).await, Some(head));
+        }
+    }
+
+    #[tokio::test]
+    async fn exact_branch_tip_reads_a_packed_ref() {
+        let (_g, repo, feat, _head) = delete_fixture("tip-packed").await;
+        run(&repo, &["pack-refs", "--all"]).await;
+        let loose = std::path::Path::new(&repo).join(".git/refs/heads/feat");
+        assert!(!loose.exists(), "fixture sanity: feat is packed only");
+        assert_eq!(exact_branch_tip(&repo, "feat").await.unwrap(), Some(feat));
+    }
+
+    /// `for-each-ref refs/heads/topic` lists `topic/x` too; only an exact line counts.
+    #[tokio::test]
+    async fn exact_branch_tip_reads_no_branch_for_a_slash_prefix() {
+        let (_g, repo, feat, _head) = delete_fixture("tip-slash-prefix").await;
+        run(&repo, &["branch", "topic/x", &feat]).await;
+        assert_eq!(exact_branch_tip(&repo, "topic").await.unwrap(), None);
+        assert_eq!(
+            exact_branch_tip(&repo, "topic/x").await.unwrap(),
+            Some(feat)
+        );
+    }
+
+    /// A dangling symbolic ref reads as missing, so its delete is not found and the alias
+    /// stays a symbolic ref.
+    #[tokio::test]
+    async fn delete_branch_leaves_a_dangling_symbolic_ref() {
+        let (_g, repo, _feat, _head) = delete_fixture("del-dangling").await;
+        run(
+            &repo,
+            &["symbolic-ref", "refs/heads/dangling", "refs/heads/missing"],
+        )
+        .await;
+        assert_eq!(exact_branch_tip(&repo, "dangling").await.unwrap(), None);
+
+        let err = delete(&AppState::default(), &repo, "dangling", None)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, AppError::Git { code: 1, stderr }
+                if stderr == "error: branch 'dangling' not found"),
+            "{err:?}"
+        );
+        assert_eq!(
+            run(&repo, &["symbolic-ref", "refs/heads/dangling"])
+                .await
+                .trim(),
+            "refs/heads/missing"
+        );
+    }
+
+    #[tokio::test]
+    async fn exact_branch_tip_fails_outside_a_repository() {
+        let (_g, base) = temp_base("tip-no-repo");
+        let dir = base.to_string_lossy().into_owned();
+        assert!(exact_branch_tip(&dir, "feat").await.is_err());
+    }
+
+    #[test]
+    fn git_dirs_need_exactly_two_lines() {
+        for text in [
+            "C:/r/.git\nC:/r/.git/worktrees/w\n",
+            "C:/r/.git\r\nC:/r/.git/worktrees/w\r\n",
+            "C:/r/.git\nC:/r/.git/worktrees/w",
+        ] {
+            let dirs = super::parse_git_dirs(text).unwrap();
+            assert_eq!(
+                dirs.common,
+                std::path::PathBuf::from("C:/r/.git"),
+                "{text:?}"
+            );
+            assert_eq!(
+                dirs.own_admin,
+                crate::git::worktree::canonical_wt_path("C:/r/.git/worktrees/w"),
+                "{text:?}"
+            );
+        }
+        for text in [
+            "",
+            "C:/r/.git\n",
+            "C:/r/.git\n\n",
+            "\nC:/r/.git\n",
+            "\r\nC:/r/.git\n",
+            // A repository path holding a newline: three lines, which no split can trust.
+            "/tmp/a\nb/.git\n/tmp/a\nb/.git\n",
+            "/tmp/a\nb/.git\n/tmp/a\n",
+            "C:/r/.git\nC:/r/.git/worktrees/w\n\n",
+        ] {
+            let err = super::parse_git_dirs(text).err().expect(text);
+            assert!(
+                matches!(&err, AppError::Command(m)
+                    if m == "git did not report this checkout's git directory."),
+                "{text:?}: {err:?}"
+            );
+        }
+    }
+
+    /// Two branches that differ only in case coexist once one is packed: each name
+    /// reads and deletes its own ref. On a case-sensitive filesystem these are two
+    /// ordinary branches, a passing control.
+    #[tokio::test]
+    async fn case_twins_each_read_and_delete_their_own_ref() {
+        let (_g, repo, feat, head) = delete_fixture("del-case-twins").await;
+        run(&repo, &["pack-refs", "--all"]).await;
+        run(&repo, &["update-ref", "refs/heads/Feat", &head]).await;
+        let listing = |repo: String| async move {
+            run(
+                &repo,
+                &[
+                    "for-each-ref",
+                    "--format=%(refname) %(objectname)",
+                    "refs/heads",
+                ],
+            )
+            .await
+        };
+        let listed = listing(repo.clone()).await;
+        let (feat_line, twin_line) = (
+            format!("{} {feat}", "refs/heads/feat"),
+            format!("{} {head}", "refs/heads/Feat"),
+        );
+        assert!(
+            listed.lines().any(|l| l == feat_line) && listed.lines().any(|l| l == twin_line),
+            "fixture sanity: {listed}"
+        );
+
+        assert_eq!(
+            exact_branch_tip(&repo, "feat").await.unwrap(),
+            Some(feat.clone())
+        );
+        assert_eq!(
+            exact_branch_tip(&repo, "Feat").await.unwrap(),
+            Some(head.clone())
+        );
+        // Config subsections are case-sensitive, so the twin's settings are its own.
+        let feat_section = branch_section(&repo, "feat").await;
+        for key in [
+            "remote origin",
+            "merge refs/heads/feat",
+            "gitdesktoplocalonly true",
+        ] {
+            assert!(
+                feat_section
+                    .lines()
+                    .any(|l| l == format!("branch.feat.{key}")),
+                "fixture sanity: {feat_section}"
+            );
+        }
+        let outcome = delete(&AppState::default(), &repo, "Feat", None).await;
+        assert_eq!(
+            outcome.unwrap(),
+            DeleteBranchOutcome::Deleted {
+                tip: head,
+                kept_local: false,
+                upstream: None,
+            }
+        );
+        let listed = listing(repo.clone()).await;
+        assert!(listed.lines().any(|l| l == feat_line), "{listed}");
+        assert!(!listed.lines().any(|l| l == twin_line), "{listed}");
+        let packed =
+            std::fs::read_to_string(std::path::Path::new(&repo).join(".git/packed-refs")).unwrap();
+        assert!(
+            packed
+                .lines()
+                .any(|l| l == format!("{feat} {}", "refs/heads/feat")),
+            "{packed}"
+        );
+        assert_eq!(branch_section(&repo, "feat").await, feat_section);
+    }
+
+    /// Whether `name` is aliased in `repo`: `for-each-ref` lists no ref of that exact
+    /// spelling, yet `show-ref --verify` answers, as it does on a case-insensitive
+    /// filesystem that resolves the spelling to another name's loose file.
+    pub(crate) async fn is_aliased(repo: &str, name: &str) -> bool {
+        let full_ref = super::branch_full_ref(name).unwrap();
+        let listed = run(repo, &["for-each-ref", "--format=%(refname)", &full_ref]).await;
+        let shown = run_git_raw(
+            Some(repo),
+            &["show-ref", "--verify", "--quiet", &full_ref],
+            TEST_GIT_HANG_GUARD,
+        )
+        .await
+        .unwrap();
+        listed.trim().is_empty() && shown.code == 0
+    }
+
+    /// `delete_fixture` plus a `chore/x` branch, so a later `Chore/z` lands in the existing
+    /// `chore/` folder and is listed as `chore/z`.
+    async fn aliasing_fixture(tag: &str) -> (tempfile::TempDir, String) {
+        let (g, repo, _feat, _head) = delete_fixture(tag).await;
+        run(&repo, &["branch", "chore/x"]).await;
+        (g, repo)
+    }
+
+    /// HEAD on `Chore/z` while the ref is stored as `chore/z`: the listed name is the
+    /// current branch, so its delete is refused, pinned or not, and in the pass after
+    /// `update-ref` too. Returns early on a case-sensitive filesystem or a non-files ref
+    /// backend, where `Chore/z` is a ref of its own and the shape cannot arise.
+    #[tokio::test]
+    async fn delete_branch_refuses_the_stored_spelling_of_the_checked_out_branch() {
+        let (_g, repo) = aliasing_fixture("del-alias-current").await;
+        run(&repo, &["switch", "-q", "-c", "Chore/z"]).await;
+        std::fs::write(std::path::Path::new(&repo).join("z.txt"), "z\n").unwrap();
+        run(&repo, &["add", "-A"]).await;
+        run(&repo, &["commit", "-qm", "z"]).await;
+        if !is_aliased(&repo, "Chore/z").await {
+            return;
+        }
+        let tip = exact_branch_tip(&repo, "chore/z").await.unwrap().unwrap();
+        let loose = std::path::Path::new(&repo).join(".git/refs/heads/chore/z");
+        let refused =
+            "chore/z is checked out here — switch to another branch before deleting chore/z.";
+        let state = AppState::default();
+
+        for pin in [None, Some(tip.as_str())] {
+            let err = delete(&state, &repo, "chore/z", pin).await.unwrap_err();
+            assert!(
+                matches!(&err, AppError::Command(m) if m == refused),
+                "pinned {pin:?}: {err:?}"
+            );
+            assert!(loose.is_file());
+            assert_eq!(
+                run(&repo, &["symbolic-ref", "HEAD"]).await.trim(),
+                "refs/heads/Chore/z"
+            );
+            assert_eq!(full_ref_tip(&repo, "HEAD").await, Some(tip.clone()));
+        }
+
+        // The pass after the delete: HEAD lands on the aliased spelling meanwhile.
+        run(&repo, &["switch", "-q", "--detach"]).await;
+        let hook = git_at_phase(
+            DeletePhase::BeforeDelete,
+            &repo,
+            &["symbolic-ref", "HEAD", "refs/heads/Chore/z"],
+        );
+        let err = DELETE_PHASE_HOOK
+            .scope(hook, delete(&state, &repo, "chore/z", Some(&tip)))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, AppError::Command(m) if m == refused),
+            "{err:?}"
+        );
+        assert_eq!(
+            full_ref_tip(&repo, "HEAD").await,
+            Some(tip.clone()),
+            "not unborn"
+        );
+        assert_eq!(exact_branch_tip(&repo, "chore/z").await.unwrap(), Some(tip));
+    }
+
+    /// The same shape held by a linked worktree whose porcelain line says
+    /// `branch refs/heads/Chore/z`, before the delete and in the pass after it. Returns
+    /// early on a case-sensitive filesystem or a non-files ref backend, as above.
+    #[tokio::test]
+    async fn delete_branch_refuses_the_stored_spelling_a_sibling_worktree_holds() {
+        let (g, repo) = aliasing_fixture("del-alias-sibling").await;
+        let wt = g.path().join("alias-wt").to_string_lossy().into_owned();
+        run(&repo, &["worktree", "add", "-q", "-b", "Chore/z", &wt]).await;
+        if !is_aliased(&repo, "Chore/z").await {
+            return;
+        }
+        let tip = exact_branch_tip(&repo, "chore/z").await.unwrap().unwrap();
+        let held = |err: &AppError| {
+            matches!(err, AppError::Command(m)
+                if m.starts_with("chore/z is checked out in the worktree at")
+                    && m.contains("alias-wt")
+                    && m.ends_with("before deleting chore/z."))
+        };
+        let state = AppState::default();
+
+        for pin in [None, Some(tip.as_str())] {
+            let err = delete(&state, &repo, "chore/z", pin).await.unwrap_err();
+            assert!(held(&err), "pinned {pin:?}: {err:?}");
+            assert_eq!(
+                exact_branch_tip(&repo, "chore/z").await.unwrap(),
+                Some(tip.clone())
+            );
+            assert_eq!(
+                run(&wt, &["symbolic-ref", "HEAD"]).await.trim(),
+                "refs/heads/Chore/z"
+            );
+        }
+
+        // The pass after the delete: the sibling lands on the aliased spelling meanwhile.
+        run(&wt, &["switch", "-q", "--detach"]).await;
+        let hook = git_at_phase(
+            DeletePhase::BeforeDelete,
+            &wt,
+            &["symbolic-ref", "HEAD", "refs/heads/Chore/z"],
+        );
+        let err = DELETE_PHASE_HOOK
+            .scope(hook, delete(&state, &repo, "chore/z", Some(&tip)))
+            .await
+            .unwrap_err();
+        assert!(held(&err), "{err:?}");
+        assert_eq!(
+            full_ref_tip(&wt, "HEAD").await,
+            Some(tip.clone()),
+            "not unborn"
+        );
+        assert_eq!(exact_branch_tip(&repo, "chore/z").await.unwrap(), Some(tip));
+    }
+
+    /// `branch_tip_sha` answers an aliased spelling through the loose file, never git's
+    /// ref-search fallback or a tag. Returns early on a case-sensitive filesystem or a
+    /// non-files ref backend, as above.
+    #[tokio::test]
+    async fn branch_tip_sha_reads_an_aliased_spelling() {
+        let (_g, repo) = aliasing_fixture("tip-alias").await;
+        run(&repo, &["branch", "Chore/z"]).await;
+        run(&repo, &["update-ref", "refs/heads/refs/heads/Fb", "HEAD"]).await;
+        run(&repo, &["tag", "Tg"]).await;
+        if !is_aliased(&repo, "Chore/z").await {
+            return;
+        }
+        let tip = full_ref_tip(&repo, "HEAD").await.unwrap();
+        assert_eq!(
+            full_ref_tip(&repo, "refs/heads/Fb").await,
+            Some(tip.clone()),
+            "fixture sanity: rev-parse takes the fallback"
+        );
+
+        assert_eq!(
+            branch_tip_sha(&repo, "Chore/z").await.unwrap(),
+            Some(tip.clone())
+        );
+        assert_eq!(branch_tip_sha(&repo, "chore/z").await.unwrap(), Some(tip));
+        assert_eq!(branch_tip_sha(&repo, "Nope").await.unwrap(), None);
+        assert_eq!(branch_tip_sha(&repo, "Fb").await.unwrap(), None);
+        assert_eq!(branch_tip_sha(&repo, "Tg").await.unwrap(), None);
+    }
+
+    /// HEAD on `Chore/z` (stored as `chore/z`) at `z1`, with `up` one commit ahead and set
+    /// as `chore/z`'s upstream. Returns (guard, repo, z1, up's tip), or `None` on a
+    /// case-sensitive filesystem or a non-files ref backend, where `Chore/z` is a ref of
+    /// its own.
+    async fn aliased_current_fixture(
+        tag: &str,
+    ) -> Option<(tempfile::TempDir, String, String, String)> {
+        let (g, repo) = aliasing_fixture(tag).await;
+        let commit = |repo: String, file: &'static str| async move {
+            std::fs::write(std::path::Path::new(&repo).join(file), "z\n").unwrap();
+            run(&repo, &["add", "-A"]).await;
+            run(&repo, &["commit", "-qm", file]).await;
+        };
+        run(&repo, &["switch", "-q", "-c", "Chore/z"]).await;
+        commit(repo.clone(), "z1.txt").await;
+        run(&repo, &["switch", "-q", "-c", "up"]).await;
+        commit(repo.clone(), "z2.txt").await;
+        run(&repo, &["switch", "-q", "Chore/z"]).await;
+        if !is_aliased(&repo, "Chore/z").await {
+            return None;
+        }
+        assert_eq!(
+            run(&repo, &["symbolic-ref", "HEAD"]).await.trim(),
+            "refs/heads/Chore/z",
+            "fixture sanity"
+        );
+        run(&repo, &["config", "branch.chore/z.remote", "."]).await;
+        run(&repo, &["config", "branch.chore/z.merge", "refs/heads/up"]).await;
+        let z1 = full_ref_tip(&repo, "HEAD").await.unwrap();
+        let up = full_ref_tip(&repo, "refs/heads/up").await.unwrap();
+        Some((g, repo, z1, up))
+    }
+
+    /// The reset asked about the stored spelling of the checked-out branch takes the
+    /// current branch's refusal, so the ref never moves under the working tree. Returns
+    /// early on a case-sensitive filesystem or a non-files ref backend, as above.
+    #[tokio::test]
+    async fn reset_to_upstream_refuses_the_stored_spelling_of_the_checked_out_branch() {
+        let Some((_g, repo, z1, up)) = aliased_current_fixture("reset-alias-current").await else {
+            return;
+        };
+        let err = branch_reset_to_upstream(&AppState::default(), &repo, "chore/z", &up, &z1)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, AppError::Command(m) if m == "chore/z is checked out here — use \
+                Reset to chore/z's upstream from the sync controls, which moves your working \
+                tree with it."),
+            "{err:?}"
+        );
+        assert_eq!(full_ref_tip(&repo, "HEAD").await, Some(z1));
+        assert!(!std::path::Path::new(&repo).join("z2.txt").exists());
+    }
+
+    /// The update asked about the stored spelling of the checked-out branch merges in
+    /// place, so HEAD's commit and the working tree move together. Returns early on a
+    /// case-sensitive filesystem or a non-files ref backend, as above.
+    #[tokio::test]
+    async fn update_branch_from_merges_the_stored_spelling_of_the_checked_out_branch_in_place() {
+        let Some((_g, repo, _z1, up)) = aliased_current_fixture("update-alias-current").await
+        else {
+            return;
+        };
+        let outcome = update_branch_from(
+            &AppState::default(),
+            &repo,
+            "chore/z",
+            "up",
+            &HashSet::new(),
+            None,
+        )
+        .await;
+        assert!(outcome.is_ok(), "{outcome:?}");
+        assert_eq!(full_ref_tip(&repo, "HEAD").await, Some(up));
+        assert!(std::path::Path::new(&repo).join("z2.txt").is_file());
+        assert_eq!(run(&repo, &["status", "--porcelain"]).await.trim(), "");
+        assert_eq!(
+            run(&repo, &["symbolic-ref", "HEAD"]).await.trim(),
+            "refs/heads/Chore/z"
+        );
+    }
+
+    /// A rebase stopped on `Chore/z` (stored as `chore/z`) records `refs/heads/Chore/z` as
+    /// its head-name, and HEAD is detached, so only the operation guard stands between a
+    /// delete of the listed `chore/z` and the ref: it refuses as for the exact name.
+    /// Returns early on a case-sensitive filesystem or a non-files ref backend, where
+    /// `Chore/z` is a ref of its own.
+    #[tokio::test]
+    async fn delete_branch_refuses_the_stored_spelling_of_a_branch_being_rebased() {
+        let Some((_g, repo, z1, _up)) = aliased_current_fixture("del-alias-rebase").await else {
+            return;
+        };
+        run(&repo, &["switch", "-q", "-c", "base", "HEAD~1"]).await;
+        std::fs::write(std::path::Path::new(&repo).join("z1.txt"), "base\n").unwrap();
+        run(&repo, &["add", "-A"]).await;
+        run(&repo, &["commit", "-qm", "base z1"]).await;
+        run(&repo, &["switch", "-q", "Chore/z"]).await;
+        let rebase = run_git_raw(Some(&repo), &["rebase", "base"], TEST_GIT_HANG_GUARD)
+            .await
+            .unwrap();
+        assert_ne!(
+            rebase.code, 0,
+            "fixture sanity: the rebase stops on a conflict"
+        );
+        let head_name = std::path::Path::new(&repo).join(".git/rebase-merge/head-name");
+        assert_eq!(
+            std::fs::read_to_string(head_name).unwrap().trim_end(),
+            "refs/heads/Chore/z",
+            "fixture sanity"
+        );
+        let state = AppState::default();
+
+        for pin in [None, Some(z1.as_str())] {
+            let err = delete(&state, &repo, "chore/z", pin).await.unwrap_err();
+            assert!(
+                matches!(&err, AppError::Command(m) if m == "chore/z is being rebased here — \
+                    finish or abort that rebase before deleting chore/z."),
+                "pinned {pin:?}: {err:?}"
+            );
+            assert_eq!(
+                exact_branch_tip(&repo, "chore/z").await.unwrap(),
+                Some(z1.clone())
+            );
+        }
+    }
+
+    /// A bisect started on `Chore/z` (stored as `chore/z`) records `Chore/z` in
+    /// `BISECT_START` and detaches HEAD at its first step, so a delete of the listed
+    /// `chore/z` takes the bisect refusal. Returns early on a case-sensitive filesystem or
+    /// a non-files ref backend, where `Chore/z` is a ref of its own.
+    #[tokio::test]
+    async fn delete_branch_refuses_the_stored_spelling_of_a_branch_being_bisected() {
+        let Some((_g, repo, _z1, _up)) = aliased_current_fixture("del-alias-bisect").await else {
+            return;
+        };
+        for file in ["z3.txt", "z4.txt"] {
+            std::fs::write(std::path::Path::new(&repo).join(file), "z\n").unwrap();
+            run(&repo, &["add", "-A"]).await;
+            run(&repo, &["commit", "-qm", file]).await;
+        }
+        let tip = full_ref_tip(&repo, "HEAD").await.unwrap();
+        run(&repo, &["bisect", "start", "Chore/z", "HEAD~3"]).await;
+        let start = std::path::Path::new(&repo).join(".git/BISECT_START");
+        assert_eq!(
+            std::fs::read_to_string(start).unwrap().trim_end(),
+            "Chore/z",
+            "fixture sanity"
+        );
+        let detached = run_git_raw(
+            Some(&repo),
+            &["symbolic-ref", "-q", "HEAD"],
+            TEST_GIT_HANG_GUARD,
+        )
+        .await
+        .unwrap();
+        assert_ne!(detached.code, 0, "fixture sanity: the bisect detached HEAD");
+        let state = AppState::default();
+
+        for pin in [None, Some(tip.as_str())] {
+            let err = delete(&state, &repo, "chore/z", pin).await.unwrap_err();
+            assert!(
+                matches!(&err, AppError::Command(m) if m == "chore/z is being bisected here — \
+                    end that bisect (git bisect reset) before deleting chore/z."),
+                "pinned {pin:?}: {err:?}"
+            );
+            assert_eq!(
+                exact_branch_tip(&repo, "chore/z").await.unwrap(),
+                Some(tip.clone())
+            );
+        }
+    }
+
+    #[test]
+    fn eq_ignoring_case_folds_non_ascii_letters() {
+        for (a, b, same) in [
+            ("É/z", "é/z", true),
+            ("Chore/z", "chore/z", true),
+            ("é/z", "e/z", false),
+            ("feat", "fear", false),
+            // Measured on NTFS: a capital sigma aliases the medial one, never the final.
+            ("AΣ", "aσ", true),
+            ("AΣ", "aς", false),
+            ("aσ", "aς", false),
+        ] {
+            assert_eq!(super::eq_ignoring_case(a, b), same, "{a} vs {b}");
+        }
+    }
+
+    /// `delete_fixture` plus `<dir>/x`, then `held` (the stored `<dir>/z` or its
+    /// capitalized spelling) checked out at `z1` in a linked worktree when `linked`, else
+    /// here, with `up` one commit ahead. Returns (guard, repo, checkout, z1, up), or
+    /// `None` when the capitalized spelling is not aliased: a case-sensitive filesystem,
+    /// or a non-files ref backend (`GIT_DEFAULT_REF_FORMAT` beats the fixture's `-c` pin).
+    async fn held_spelling_fixture(
+        tag: &str,
+        dir: &str,
+        held: &str,
+        linked: bool,
+    ) -> Option<(tempfile::TempDir, String, String, String, String)> {
+        let (g, repo, _feat, _head) = delete_fixture(tag).await;
+        run(&repo, &["branch", &format!("{dir}/x")]).await;
+        let aliased = format!("{}{}/z", dir[..1].to_uppercase(), &dir[1..]);
+        let checkout = if linked {
+            let wt = g.path().join("held-wt").to_string_lossy().into_owned();
+            run(&repo, &["worktree", "add", "-q", "-b", held, &wt]).await;
+            wt
+        } else {
+            run(&repo, &["switch", "-q", "-c", held]).await;
+            repo.clone()
+        };
+        let commit = |at: String, file: &'static str| async move {
+            std::fs::write(std::path::Path::new(&at).join(file), "z\n").unwrap();
+            run(&at, &["add", "-A"]).await;
+            run(&at, &["commit", "-qm", file]).await;
+        };
+        commit(checkout.clone(), "z1.txt").await;
+        run(&checkout, &["switch", "-q", "-c", "up"]).await;
+        commit(checkout.clone(), "z2.txt").await;
+        run(&checkout, &["switch", "-q", held]).await;
+        if !is_aliased(&repo, &aliased).await {
+            return None;
+        }
+        let z1 = full_ref_tip(&checkout, "HEAD").await.unwrap();
+        let up = full_ref_tip(&repo, "refs/heads/up").await.unwrap();
+        Some((g, repo, checkout, z1, up))
+    }
+
+    /// A checkout (this one, then a sibling) on the stored `chore/z` while the reset names
+    /// the aliased `Chore/z`: no guard matches, so the exact tip read refuses as moved
+    /// rather than `update-ref` writing `chore/z`'s file under that checkout. Returns
+    /// early on a case-sensitive filesystem or a non-files ref backend.
+    #[tokio::test]
+    async fn reset_to_upstream_refuses_an_aliased_spelling_of_a_checked_out_branch() {
+        for linked in [false, true] {
+            let Some((_g, repo, checkout, z1, up)) =
+                held_spelling_fixture("reset-alias-target", "chore", "chore/z", linked).await
+            else {
+                return;
+            };
+            run(&repo, &["config", "branch.Chore/z.remote", "."]).await;
+            run(&repo, &["config", "branch.Chore/z.merge", "refs/heads/up"]).await;
+            let err = branch_reset_to_upstream(&AppState::default(), &repo, "Chore/z", &up, &z1)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(&err, AppError::Git { stderr, .. }
+                    if stderr == "Chore/z changed since you confirmed — nothing was reset."),
+                "linked {linked}: {err:?}"
+            );
+            assert_eq!(
+                exact_branch_tip(&repo, "chore/z").await.unwrap(),
+                Some(z1.clone())
+            );
+            assert_eq!(full_ref_tip(&checkout, "HEAD").await, Some(z1));
+            assert!(!std::path::Path::new(&checkout).join("z2.txt").exists());
+            assert_eq!(run(&checkout, &["status", "--porcelain"]).await.trim(), "");
+        }
+    }
+
+    /// A checkout (this one, then a sibling) on `Chore/z` with `chore/z` packed after the
+    /// checkout, so its HEAD reads no ref now: a bare write of `chore/z` would make a loose
+    /// file that HEAD then reads, so the reset still refuses as checked out and writes
+    /// nothing. Returns early on a case-sensitive filesystem or a non-files ref backend.
+    #[tokio::test]
+    async fn reset_to_upstream_refuses_a_checkout_whose_branch_was_packed_after_it() {
+        for linked in [false, true] {
+            let Some((_g, repo, checkout, z1, up)) =
+                held_spelling_fixture("reset-packed-holder", "chore", "Chore/z", linked).await
+            else {
+                return;
+            };
+            run(&repo, &["config", "branch.chore/z.remote", "."]).await;
+            run(&repo, &["config", "branch.chore/z.merge", "refs/heads/up"]).await;
+            run(&repo, &["pack-refs", "--all"]).await;
+            assert_eq!(
+                full_ref_tip(&checkout, "HEAD").await,
+                None,
+                "fixture sanity: HEAD reads no ref"
+            );
+            let err = branch_reset_to_upstream(&AppState::default(), &repo, "chore/z", &up, &z1)
+                .await
+                .unwrap_err();
+            let refused = match &err {
+                AppError::Command(m) if linked => {
+                    m.starts_with("chore/z is checked out in the worktree at ")
+                        && m.ends_with("before resetting chore/z.")
+                }
+                AppError::Command(m) => {
+                    m == "chore/z is checked out here — use Reset to chore/z's upstream from \
+                          the sync controls, which moves your working tree with it."
+                }
+                _ => false,
+            };
+            assert!(refused, "linked {linked}: {err:?}");
+            assert_eq!(
+                exact_branch_tip(&repo, "chore/z").await.unwrap(),
+                Some(z1.clone())
+            );
+            assert_eq!(
+                full_ref_tip(&checkout, "HEAD").await,
+                None,
+                "linked {linked}"
+            );
+        }
+    }
+
+    /// A rebase stopped on `Chore/z` with `chore/z` packed mid-rebase: the recorded
+    /// spelling reads no ref, but a bare write would make one it reads, so the reset gets
+    /// the in-operation refusal and the ref stays. Returns early on a case-sensitive
+    /// filesystem or a non-files ref backend.
+    #[tokio::test]
+    async fn reset_to_upstream_refuses_a_rebase_whose_branch_was_packed_mid_rebase() {
+        let Some((_g, repo, z1, up)) = aliased_current_fixture("reset-packed-rebase").await else {
+            return;
+        };
+        run(&repo, &["switch", "-q", "-c", "base", "HEAD~1"]).await;
+        std::fs::write(std::path::Path::new(&repo).join("z1.txt"), "base\n").unwrap();
+        run(&repo, &["add", "-A"]).await;
+        run(&repo, &["commit", "-qm", "base z1"]).await;
+        run(&repo, &["switch", "-q", "Chore/z"]).await;
+        let rebase = run_git_raw(Some(&repo), &["rebase", "base"], TEST_GIT_HANG_GUARD)
+            .await
+            .unwrap();
+        assert_ne!(
+            rebase.code, 0,
+            "fixture sanity: the rebase stops on a conflict"
+        );
+        run(&repo, &["pack-refs", "--all"]).await;
+        assert!(
+            !is_aliased(&repo, "Chore/z").await,
+            "fixture sanity: the recorded spelling reads no ref"
+        );
+        let err = branch_reset_to_upstream(&AppState::default(), &repo, "chore/z", &up, &z1)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, AppError::Command(m) if m == "chore/z is being rebased here — \
+                finish or abort that rebase before resetting chore/z."),
+            "{err:?}"
+        );
+        assert_eq!(exact_branch_tip(&repo, "chore/z").await.unwrap(), Some(z1));
+    }
+
+    /// The update names the aliased `<Dir>/z` while the branch is stored as `<dir>/z`: it
+    /// acts on the stored branch. Held here, it merges in place (HEAD, the ref, the index
+    /// and the tree move together); held by a sibling, it runs inside that sibling; held
+    /// nowhere, the stored ref fast-forwards and no second ref appears. The sibling's
+    /// holder arm mints a marker under the process-wide root override, so its branch is
+    /// one no other test uses. Returns early on a case-sensitive filesystem or a non-files
+    /// ref backend.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn update_branch_from_acts_on_the_stored_spelling_of_an_aliased_target() {
+        for (dir, linked, held) in [
+            ("chore", false, true),
+            ("sib", true, true),
+            ("chore", false, false),
+        ] {
+            let stored = format!("{dir}/z");
+            let aliased = format!("{}{}/z", dir[..1].to_uppercase(), &dir[1..]);
+            let Some((_g, repo, checkout, _z1, up)) =
+                held_spelling_fixture("update-alias-target", dir, &stored, linked).await
+            else {
+                return;
+            };
+            if !held {
+                run(&repo, &["switch", "-q", "up"]).await;
+            }
+            let main_head = full_ref_tip(&repo, "HEAD").await;
+            // Unpacked into two bindings: held as one tuple, the lock would drop before
+            // the override it serializes.
+            let (_serialized, _override) = linked
+                .then(|| holder_marker_root(&repo))
+                .map(|(lock, installed, _)| (lock, installed))
+                .unzip();
+            let outcome = update_branch_from(
+                &AppState::default(),
+                &repo,
+                &aliased,
+                "up",
+                &HashSet::new(),
+                None,
+            )
+            .await;
+            let case = format!("{aliased}, linked {linked}, held {held}");
+            let outcome = outcome.unwrap_or_else(|e| panic!("{case}: {e:?}"));
+            assert_eq!(outcome.outcome, "fast-forward", "{case}");
+            assert_eq!(outcome.holder.is_some(), linked, "{case}");
+            let listed = run(
+                &repo,
+                &["for-each-ref", "--format=%(refname)", "refs/heads/"],
+            )
+            .await;
+            let names: Vec<&str> = listed
+                .lines()
+                .filter_map(|l| l.strip_prefix("refs/heads/"))
+                .collect();
+            assert!(names.contains(&stored.as_str()), "{case}: {names:?}");
+            assert!(!names.contains(&aliased.as_str()), "{case}: {names:?}");
+            assert_eq!(
+                exact_branch_tip(&repo, &stored).await.unwrap(),
+                Some(up.clone()),
+                "{case}"
+            );
+            if held {
+                assert_eq!(full_ref_tip(&checkout, "HEAD").await, Some(up), "{case}");
+                assert!(std::path::Path::new(&checkout).join("z2.txt").is_file());
+                assert_eq!(run(&checkout, &["status", "--porcelain"]).await.trim(), "");
+                let symref = run(&checkout, &["symbolic-ref", "HEAD"]).await;
+                assert_eq!(
+                    symref.trim().strip_prefix("refs/heads/"),
+                    Some(stored.as_str())
+                );
+            }
+            if linked || !held {
+                assert_eq!(full_ref_tip(&repo, "HEAD").await, main_head, "{case}");
+            }
+        }
+    }
+
+    /// A sibling on `Upd/z` holds the stored `upd/z`, so the update runs inside it: its
+    /// HEAD and tree move together. Returns early on a case-sensitive filesystem or a
+    /// non-files ref backend.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn update_branch_from_updates_an_aliased_sibling_in_place() {
+        let Some((_g, repo, wt, _z1, up)) =
+            held_spelling_fixture("update-alias-sibling", "upd", "Upd/z", true).await
+        else {
+            return;
+        };
+        // The holder arm mints an update marker under the process-wide root override, so
+        // the branch name is one no other test uses.
+        let (_serialized, _override, _root) = holder_marker_root(&repo);
+        let outcome = update_branch_from(
+            &AppState::default(),
+            &repo,
+            "upd/z",
+            "up",
+            &HashSet::new(),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome.outcome, "fast-forward");
+        assert!(outcome.holder.is_some(), "{outcome:?}");
+        assert_eq!(full_ref_tip(&wt, "HEAD").await, Some(up));
+        assert!(std::path::Path::new(&wt).join("z2.txt").is_file());
+        assert_eq!(run(&wt, &["status", "--porcelain"]).await.trim(), "");
+        assert_eq!(
+            run(&wt, &["symbolic-ref", "HEAD"]).await.trim(),
+            "refs/heads/Upd/z"
+        );
+    }
+
+    /// HEAD on `É/z` while the ref is stored as `é/z`: refused up front (the reflog
+    /// survives, so nothing was deleted and put back), and when HEAD lands there after the
+    /// first guard pass, the delete is put back and HEAD resolves as before. Returns early
+    /// on a case-sensitive filesystem or a non-files ref backend.
+    #[tokio::test]
+    async fn delete_branch_puts_back_a_ref_under_a_non_ascii_case_variant_checkout() {
+        let (_g, repo, _feat, head) = delete_fixture("del-alias-nonascii").await;
+        run(&repo, &["branch", "é/z"]).await;
+        if !is_aliased(&repo, "É/z").await {
+            return;
+        }
+        let refused = "é/z is checked out here — switch to another branch before deleting é/z.";
+        let state = AppState::default();
+
+        run(&repo, &["symbolic-ref", "HEAD", "refs/heads/É/z"]).await;
+        let err = delete(&state, &repo, "é/z", None).await.unwrap_err();
+        assert!(
+            matches!(&err, AppError::Command(m) if m == refused),
+            "{err:?}"
+        );
+        // A put-back starts a fresh reflog, so the creation entry proves no delete ran.
+        let reflog = run(&repo, &["reflog", "show", "--format=%gs", "refs/heads/é/z"]).await;
+        assert!(
+            reflog.contains("branch: Created from"),
+            "never deleted: {reflog}"
+        );
+
+        run(&repo, &["switch", "-q", "--detach"]).await;
+        let hook = git_at_phase(
+            DeletePhase::BeforeDelete,
+            &repo,
+            &["symbolic-ref", "HEAD", "refs/heads/É/z"],
+        );
+        let err = DELETE_PHASE_HOOK
+            .scope(hook, delete(&state, &repo, "é/z", Some(&head)))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, AppError::Command(m) if m == refused),
+            "{err:?}"
+        );
+        assert_eq!(
+            exact_branch_tip(&repo, "é/z").await.unwrap(),
+            Some(head.clone())
+        );
+        assert_eq!(full_ref_tip(&repo, "HEAD").await, Some(head));
+    }
+
+    /// `Feat` packed at the seed and `feat` loose at `head`: a checkout on `Feat` reads
+    /// `feat`'s loose file. Refused up front (the reflog survives), and when HEAD lands on
+    /// `Feat` after the first guard pass, only the HEAD compare sees it (with the loose
+    /// file gone, `Feat` reads its own packed ref): the delete is put back and HEAD
+    /// resolves to `head` again. Returns early on a case-sensitive filesystem or a
+    /// non-files ref backend, where the two never share a file.
+    #[tokio::test]
+    async fn delete_branch_puts_back_the_loose_twin_under_a_packed_twin_checkout() {
+        let Some((_g, repo, _seed, head, _up)) =
+            packed_twin_fixture("del-packed-twin", false).await
+        else {
+            return;
+        };
+        let refused = "feat is checked out here — switch to another branch before deleting feat.";
+        let state = AppState::default();
+
+        run(&repo, &["symbolic-ref", "HEAD", "refs/heads/Feat"]).await;
+        let err = delete(&state, &repo, "feat", None).await.unwrap_err();
+        assert!(
+            matches!(&err, AppError::Command(m) if m == refused),
+            "{err:?}"
+        );
+        // A put-back starts a fresh reflog, so the twin's own entry proves no delete ran.
+        let reflog = run(
+            &repo,
+            &["reflog", "show", "--format=%gs", "refs/heads/feat"],
+        )
+        .await;
+        assert!(reflog.contains("loose twin"), "never deleted: {reflog}");
+
+        run(&repo, &["switch", "-q", "--detach"]).await;
+        let hook = git_at_phase(
+            DeletePhase::BeforeDelete,
+            &repo,
+            &["symbolic-ref", "HEAD", "refs/heads/Feat"],
+        );
+        let err = DELETE_PHASE_HOOK
+            .scope(hook, delete(&state, &repo, "feat", Some(&head)))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, AppError::Command(m) if m == refused),
+            "{err:?}"
+        );
+        assert_eq!(
+            exact_branch_tip(&repo, "feat").await.unwrap(),
+            Some(head.clone())
+        );
+        assert_eq!(full_ref_tip(&repo, "HEAD").await, Some(head));
+    }
+
+    /// `delete_fixture` with `Feat` packed at the seed and `feat` loose at the next commit,
+    /// or back at the seed when `same`, created with the reflog message "loose twin", plus
+    /// `up`, a child of the next commit, as `Feat`'s upstream. Returns (guard, repo, seed,
+    /// feat's tip, up), or `None` when raw git reads the two apart: a case-sensitive
+    /// filesystem or a non-files ref backend.
+    async fn packed_twin_fixture(
+        tag: &str,
+        same: bool,
+    ) -> Option<(tempfile::TempDir, String, String, String, String)> {
+        let (g, repo, seed, head) = delete_fixture(tag).await;
+        run(&repo, &["pack-refs", "--all"]).await;
+        run(&repo, &["update-ref", "refs/heads/Feat", &seed]).await;
+        run(&repo, &["pack-refs", "--all"]).await;
+        run(&repo, &["update-ref", "-d", "refs/heads/feat", &seed]).await;
+        run(
+            &repo,
+            &["update-ref", "-m", "loose twin", "refs/heads/feat", &head],
+        )
+        .await;
+        let shown = run(
+            &repo,
+            &["show-ref", "--verify", "--hash", "refs/heads/Feat"],
+        )
+        .await;
+        let listed = run(
+            &repo,
+            &["for-each-ref", "--format=%(objectname)", "refs/heads/Feat"],
+        )
+        .await;
+        if shown.trim() != head || listed.trim() != seed {
+            return None;
+        }
+        let tree = format!("{head}^{{tree}}");
+        let up = run(&repo, &["commit-tree", &tree, "-p", &head, "-m", "up"]).await;
+        let up = up.trim().to_string();
+        run(&repo, &["update-ref", "refs/heads/up", &up]).await;
+        run(&repo, &["config", "branch.Feat.remote", "."]).await;
+        run(&repo, &["config", "branch.Feat.merge", "refs/heads/up"]).await;
+        let tip = if same {
+            run(&repo, &["update-ref", "refs/heads/feat", &seed, &head]).await;
+            seed.clone()
+        } else {
+            head
+        };
+        Some((g, repo, seed, tip, up))
+    }
+
+    /// `feat` checked out here, or in a linked worktree when `linked`; the checkout's path.
+    async fn twin_checkout(g: &tempfile::TempDir, repo: &str, linked: bool) -> String {
+        if linked {
+            let wt = g.path().join("twin-wt").to_string_lossy().into_owned();
+            run(repo, &["worktree", "add", "-q", &wt, "feat"]).await;
+            wt
+        } else {
+            run(repo, &["switch", "-q", "feat"]).await;
+            repo.to_string()
+        }
+    }
+
+    /// Both twins at their fixture tips, the checkout's HEAD at `head` over a clean tree,
+    /// and the loose file still named `feat`, all read through raw git and the disk.
+    async fn assert_twins_intact(repo: &str, checkout: &str, seed: &str, tip: &str, head: &str) {
+        let listed = run(
+            repo,
+            &[
+                "for-each-ref",
+                "--format=%(refname) %(objectname)",
+                "refs/heads/",
+            ],
+        )
+        .await;
+        assert!(
+            listed.contains(&format!("refs/heads/Feat {seed}")),
+            "{listed}"
+        );
+        assert!(
+            listed.contains(&format!("refs/heads/feat {tip}")),
+            "{listed}"
+        );
+        assert_eq!(full_ref_tip(checkout, "HEAD").await.as_deref(), Some(head));
+        assert_eq!(run(checkout, &["status", "--porcelain"]).await.trim(), "");
+        let loose: Vec<String> =
+            std::fs::read_dir(std::path::Path::new(repo).join(".git/refs/heads"))
+                .unwrap()
+                .flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect();
+        assert!(loose.iter().any(|n| n == "feat"), "{loose:?}");
+        assert!(!loose.iter().any(|n| n == "Feat"), "{loose:?}");
+    }
+
+    const TWIN_REFUSAL: &str = "Feat and feat differ only in letter case, which this disk \
+        can't keep apart. Rename one of them, then try again.";
+
+    /// A reset of `Feat` while `feat`, sharing its loose file, is checked out (here, then
+    /// in a sibling) is refused as twins and changes nothing. Returns early on a
+    /// case-sensitive filesystem or a non-files ref backend.
+    #[tokio::test]
+    async fn reset_to_upstream_refuses_a_case_twin_of_a_checked_out_branch() {
+        for linked in [false, true] {
+            let Some((g, repo, seed, tip, up)) = packed_twin_fixture("reset-twin", false).await
+            else {
+                return;
+            };
+            let checkout = twin_checkout(&g, &repo, linked).await;
+            let err = branch_reset_to_upstream(&AppState::default(), &repo, "Feat", &up, &seed)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(&err, AppError::Command(m) if m == TWIN_REFUSAL),
+                "linked {linked}: {err:?}"
+            );
+            assert_twins_intact(&repo, &checkout, &seed, &tip, &tip).await;
+        }
+    }
+
+    /// The reset with `feat` checked out at `Feat`'s own commit: git's old-value check
+    /// passes, so only the twin refusal keeps `update-ref` off `feat`'s file, with
+    /// `core.ignorecase` true and set false (the disk folds case either way). The refs are
+    /// asserted before the verdict, so a write shows as the move it made. Returns early on
+    /// a case-sensitive filesystem or a non-files ref backend.
+    #[tokio::test]
+    async fn reset_to_upstream_refuses_a_case_twin_at_the_same_commit() {
+        for ignorecase in ["false", "true"] {
+            let Some((g, repo, seed, tip, up)) = packed_twin_fixture("reset-twin-same", true).await
+            else {
+                return;
+            };
+            run(&repo, &["config", "core.ignorecase", ignorecase]).await;
+            let checkout = twin_checkout(&g, &repo, false).await;
+            let result =
+                branch_reset_to_upstream(&AppState::default(), &repo, "Feat", &up, &seed).await;
+            assert_twins_intact(&repo, &checkout, &seed, &tip, &tip).await;
+            assert!(
+                matches!(&result, Err(AppError::Command(m)) if m == TWIN_REFUSAL),
+                "ignorecase {ignorecase}: {result:?}"
+            );
+        }
+    }
+
+    /// The update with `feat` checked out at `Feat`'s own commit and `up` ahead of both:
+    /// `fetch .`'s old value matches too, so only the twin refusal keeps it off `feat`'s
+    /// file, with `core.ignorecase` true and set false. The refs are asserted before the
+    /// verdict, so a write shows as the move it made. Returns early on a case-sensitive
+    /// filesystem or a non-files ref backend.
+    #[tokio::test]
+    async fn update_branch_from_refuses_a_case_twin_at_the_same_commit() {
+        for ignorecase in ["false", "true"] {
+            let Some((g, repo, seed, tip, _up)) =
+                packed_twin_fixture("update-twin-same", true).await
+            else {
+                return;
+            };
+            run(&repo, &["config", "core.ignorecase", ignorecase]).await;
+            let checkout = twin_checkout(&g, &repo, false).await;
+            let outcome = update_branch_from(
+                &AppState::default(),
+                &repo,
+                "Feat",
+                "up",
+                &HashSet::new(),
+                None,
+            )
+            .await;
+            assert_twins_intact(&repo, &checkout, &seed, &tip, &tip).await;
+            assert!(
+                matches!(&outcome, Err(AppError::Command(m)) if m == TWIN_REFUSAL),
+                "ignorecase {ignorecase}: {outcome:?}"
+            );
+        }
+    }
+
+    /// An update of `Feat` from `up`, a descendant of both twins, while `feat` is checked
+    /// out (here, then in a sibling): refused as twins before `fetch .` could fast-forward
+    /// `feat`'s file under that checkout. Returns early on a case-sensitive filesystem or a
+    /// non-files ref backend.
+    #[tokio::test]
+    async fn update_branch_from_refuses_a_case_twin_of_a_checked_out_branch() {
+        for linked in [false, true] {
+            let Some((g, repo, seed, tip, _up)) = packed_twin_fixture("update-twin", false).await
+            else {
+                return;
+            };
+            let checkout = twin_checkout(&g, &repo, linked).await;
+            let outcome = update_branch_from(
+                &AppState::default(),
+                &repo,
+                "Feat",
+                "up",
+                &HashSet::new(),
+                None,
+            )
+            .await;
+            assert!(
+                matches!(&outcome, Err(AppError::Command(m)) if m == TWIN_REFUSAL),
+                "linked {linked}: {outcome:?}"
+            );
+            assert_twins_intact(&repo, &checkout, &seed, &tip, &tip).await;
+        }
+    }
+
+    /// The bare-move verdict for each class: a twin is refused only where refs can alias,
+    /// and a name without an exact ref has no tip to compare against.
+    #[test]
+    fn bare_move_gate_refuses_a_twin_only_where_refs_can_alias() {
+        use super::{bare_move_gate, BranchSpelling};
+        let own = || BranchSpelling::Own { tip: "a".into() };
+        let twin = || BranchSpelling::Twin {
+            tip: "a".into(),
+            twin: "feat".into(),
+        };
+        for can_alias in [true, false] {
+            assert_eq!(
+                bare_move_gate("Feat", own(), can_alias).unwrap(),
+                Some("a".to_string())
+            );
+            assert_eq!(
+                bare_move_gate("Feat", BranchSpelling::StoredAs("feat".into()), can_alias).unwrap(),
+                None
+            );
+            assert_eq!(
+                bare_move_gate("Feat", BranchSpelling::Missing, can_alias).unwrap(),
+                None
+            );
+            let folded = BranchSpelling::FoldedTwins {
+                first: "Feat".into(),
+                second: "feat".into(),
+            };
+            assert!(matches!(
+                bare_move_gate("FEAT", folded, can_alias),
+                Err(AppError::Command(m)) if m == TWIN_REFUSAL
+            ));
+        }
+        assert!(matches!(
+            bare_move_gate("Feat", twin(), true),
+            Err(AppError::Command(m)) if m == TWIN_REFUSAL
+        ));
+        assert_eq!(
+            bare_move_gate("Feat", twin(), false).unwrap(),
+            Some("a".to_string())
+        );
+    }
+
+    /// Another spelling is stored as a branch only where git reads a ref by it: a loose
+    /// stored name read by the capitalized spelling is `StoredAs`, while a packed-only one
+    /// (whose lookup never folds case, standing in for a case-sensitive disk) is
+    /// `Missing`. Returns early on a case-sensitive filesystem or a non-files ref backend.
+    #[tokio::test]
+    async fn branch_spelling_takes_another_spelling_only_where_git_reads_it() {
+        let (_g, repo, _feat, _head) = delete_fixture("spelling-read").await;
+        run(&repo, &["branch", "solo"]).await;
+        run(&repo, &["pack-refs", "--all"]).await;
+        run(&repo, &["branch", "loose"]).await;
+        if !is_aliased(&repo, "LOOSE").await {
+            return;
+        }
+        assert_eq!(
+            super::branch_spelling(&repo, "LOOSE", false).await.unwrap(),
+            super::BranchSpelling::StoredAs("loose".to_string())
+        );
+        for find_twin in [false, true] {
+            assert_eq!(
+                super::branch_spelling(&repo, "SOLO", find_twin)
+                    .await
+                    .unwrap(),
+                super::BranchSpelling::Missing,
+                "find_twin {find_twin}"
+            );
+        }
+        assert_eq!(
+            super::stored_branch_spelling(&repo, "SOLO").await.unwrap(),
+            "SOLO"
+        );
+    }
+
+    /// A case-only holder spelling with no exact ref that reads none, as `SOLO` over the
+    /// packed-only `solo`, holds it exactly where refs can alias (true on this machine's
+    /// disk); a loose `loose` read as `LOOSE` holds. The loose row returns early on a
+    /// case-sensitive filesystem or a non-files ref backend.
+    #[tokio::test]
+    async fn holds_branch_needs_a_ref_read_by_the_holder_spelling() {
+        let (_g, repo, _feat, _head) = delete_fixture("holds-read").await;
+        run(&repo, &["branch", "solo"]).await;
+        run(&repo, &["pack-refs", "--all"]).await;
+        run(&repo, &["branch", "loose"]).await;
+        assert!(
+            !is_aliased(&repo, "SOLO").await,
+            "fixture sanity: no ref reads as SOLO"
+        );
+        let can_alias = super::refs_can_alias(&repo).await;
+        assert_eq!(super::holds_branch(&repo, "SOLO", "solo").await, can_alias);
+        assert!(super::holds_branch(&repo, "solo", "solo").await);
+        if !is_aliased(&repo, "LOOSE").await {
+            return;
+        }
+        assert!(can_alias, "a disk that aliases LOOSE folds case");
+        assert!(super::holds_branch(&repo, "SOLO", "solo").await);
+        assert!(super::holds_branch(&repo, "LOOSE", "loose").await);
+    }
+
+    /// The case-only holder verdict over each read outcome, the case-sensitive rows
+    /// included, which this machine's disk can't produce.
+    #[test]
+    fn holder_spelling_holds_by_exact_ref_loose_read_and_disk() {
+        use super::holder_spelling_holds;
+        let spawn_failed = || Err(AppError::Command("spawn failed".into()));
+        for can_alias in [false, true] {
+            assert!(!holder_spelling_holds(
+                Some("a"),
+                &Ok(Some("a".into())),
+                can_alias
+            ));
+            assert!(holder_spelling_holds(
+                Some("a"),
+                &Ok(Some("b".into())),
+                can_alias
+            ));
+            assert!(holder_spelling_holds(Some("a"), &Ok(None), can_alias));
+            assert!(holder_spelling_holds(Some("a"), &spawn_failed(), can_alias));
+            assert!(holder_spelling_holds(
+                None,
+                &Ok(Some("b".into())),
+                can_alias
+            ));
+            assert!(holder_spelling_holds(None, &spawn_failed(), can_alias));
+        }
+        assert!(!holder_spelling_holds(None, &Ok(None), false));
+        assert!(holder_spelling_holds(None, &Ok(None), true));
+    }
+
+    /// A sibling on the unborn `HOLLOW` (index emptied, so no other guard stops a merge
+    /// there) beside the packed-only `hollow`: where refs can alias it holds `hollow`, and
+    /// its leaf differs from `hollow`'s, so the update refuses with the other-spelling
+    /// sentence by the leaf clause and `hollow` stays at its seed; where they can't, it is
+    /// independent and the bare fast-forward moves `hollow`. The unreadable-HEAD clause is
+    /// pinned by the folder-variant test below.
+    /// Either way no `HOLLOW` ref is made and the sibling stays unborn. The holder arm
+    /// mints a marker under the process-wide root override, so the branch is one no other
+    /// test uses.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn update_branch_from_never_merges_into_an_unborn_case_variant_sibling() {
+        let (g, repo, seed, head) = delete_fixture("update-unborn-variant").await;
+        run(&repo, &["branch", "hollow", &seed]).await;
+        run(&repo, &["branch", "hollow-base", &head]).await;
+        run(&repo, &["pack-refs", "--all"]).await;
+        let wt = g.path().join("unborn-wt").to_string_lossy().into_owned();
+        run(&repo, &["worktree", "add", "-q", "--detach", &wt]).await;
+        run(&wt, &["symbolic-ref", "HEAD", "refs/heads/HOLLOW"]).await;
+        run(&wt, &["rm", "-rfq", "."]).await;
+        let listed = run(&repo, &["worktree", "list", "--porcelain"]).await;
+        assert!(
+            listed.lines().any(|l| l == "branch refs/heads/HOLLOW"),
+            "fixture sanity: the sibling lists the unborn spelling: {listed}"
+        );
+        assert_eq!(
+            full_ref_tip(&wt, "HEAD").await,
+            None,
+            "fixture sanity: unborn"
+        );
+        let can_alias = super::refs_can_alias(&repo).await;
+        assert_eq!(
+            super::worktree_holding_branch_checked(&repo, "hollow")
+                .await
+                .unwrap()
+                .is_some(),
+            can_alias
+        );
+
+        let (_serialized, _override, _root) = holder_marker_root(&repo);
+        let outcome = update_branch_from(
+            &AppState::default(),
+            &repo,
+            "hollow",
+            "hollow-base",
+            &HashSet::new(),
+            None,
+        )
+        .await;
+        assert_eq!(
+            exact_branch_tip(&repo, "HOLLOW").await.unwrap(),
+            None,
+            "{outcome:?}"
+        );
+        assert_eq!(full_ref_tip(&wt, "HEAD").await, None, "{outcome:?}");
+        assert_eq!(
+            run(&wt, &["symbolic-ref", "HEAD"]).await.trim(),
+            "refs/heads/HOLLOW"
+        );
+        if can_alias {
+            let Err(err) = &outcome else {
+                panic!("{outcome:?}");
+            };
+            let holder = super::worktree_holding_branch_checked(&repo, "hollow")
+                .await
+                .unwrap()
+                .unwrap();
+            let message = expect_branch_held(err, "moved", &holder, "hollow");
+            assert_eq!(
+                message,
+                super::other_spelling_message(&holder, "HOLLOW", "hollow")
+            );
+            assert_eq!(exact_branch_tip(&repo, "hollow").await.unwrap(), Some(seed));
+        } else {
+            assert!(
+                matches!(&outcome, Ok(done) if done.holder.is_none()),
+                "{outcome:?}"
+            );
+            assert_eq!(exact_branch_tip(&repo, "hollow").await.unwrap(), Some(head));
+        }
+    }
+
+    /// A sibling on `Hollow/x`, checked out over a `hollow/x` that was packed afterwards
+    /// while a loose `hollow/y` keeps the folder, differs only in a folder, so the leaf
+    /// clause passes it, but its HEAD resolves to no commit there: the update refuses with
+    /// the other-spelling sentence by the unreadable-HEAD clause and writes nothing. Returns
+    /// early where refs can't alias (a case-sensitive filesystem, or a non-files ref
+    /// backend), where the sibling does not hold `hollow/x`. The holder arm mints a marker
+    /// under the process-wide root override, so the branch is one no other test uses.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn update_branch_from_never_merges_into_an_unreadable_folder_variant_sibling() {
+        let (g, repo, seed, head) = delete_fixture("update-unreadable-folder").await;
+        run(&repo, &["branch", "hollow/x", &seed]).await;
+        run(&repo, &["branch", "hollow/x-base", &head]).await;
+        let wt = g.path().join("folder-wt").to_string_lossy().into_owned();
+        run(&repo, &["worktree", "add", "-q", "--detach", &wt]).await;
+        run(&wt, &["symbolic-ref", "HEAD", "refs/heads/Hollow/x"]).await;
+        run(&repo, &["pack-refs", "--all"]).await;
+        run(&repo, &["update-ref", "refs/heads/hollow/y", &seed]).await;
+        run(&wt, &["rm", "-rfq", "."]).await;
+        assert_eq!(
+            full_ref_tip(&wt, "HEAD").await,
+            None,
+            "fixture sanity: unreadable"
+        );
+        if !super::refs_can_alias(&repo).await {
+            return;
+        }
+        let holder = super::worktree_holding_branch_checked(&repo, "hollow/x")
+            .await
+            .unwrap()
+            .expect("fixture sanity: the sibling holds hollow/x");
+
+        let (_serialized, _override, _root) = holder_marker_root(&repo);
+        let outcome = update_branch_from(
+            &AppState::default(),
+            &repo,
+            "hollow/x",
+            "hollow/x-base",
+            &HashSet::new(),
+            None,
+        )
+        .await;
+        let Err(err) = &outcome else {
+            panic!("{outcome:?}");
+        };
+        let message = expect_branch_held(err, "moved", &holder, "hollow/x");
+        assert_eq!(
+            message,
+            super::other_spelling_message(&holder, "Hollow/x", "hollow/x")
+        );
+        assert_eq!(
+            exact_branch_tip(&repo, "hollow/x").await.unwrap(),
+            Some(seed)
+        );
+        assert_eq!(exact_branch_tip(&repo, "Hollow/x").await.unwrap(), None);
+        assert_eq!(full_ref_tip(&wt, "HEAD").await, None, "still unreadable");
+        assert_eq!(
+            run(&wt, &["symbolic-ref", "HEAD"]).await.trim(),
+            "refs/heads/Hollow/x"
+        );
+    }
+
+    /// `delete_fixture`'s repo with `branch` (a name no other test uses) at feat's tip and
+    /// carrying an upstream, `<branch>-base` past it, and a checkout on `variant`, which
+    /// differs from `branch` in its leaf's case: a linked worktree when `linked`, else the
+    /// main checkout. With `packed`, `branch` is packed at that commit and loose one commit
+    /// later. Returns (guard, repo, checkout, branch's tip), or `None` where `variant` does
+    /// not read `branch`'s loose file (a case-sensitive filesystem, or a non-files ref
+    /// backend).
+    async fn leaf_variant_fixture(
+        tag: &str,
+        branch: &str,
+        variant: &str,
+        linked: bool,
+        packed: bool,
+    ) -> Option<(tempfile::TempDir, String, String, String)> {
+        let (g, repo, seed, head) = delete_fixture(tag).await;
+        let full = super::branch_full_ref(branch).unwrap();
+        run(&repo, &["branch", branch, &seed]).await;
+        for (key, value) in [("remote", "origin"), ("merge", full.as_str())] {
+            run(&repo, &["config", &format!("branch.{branch}.{key}"), value]).await;
+        }
+        let tip = if packed {
+            run(&repo, &["pack-refs", "--all"]).await;
+            run(&repo, &["update-ref", &full, &head]).await;
+            head
+        } else {
+            seed
+        };
+        commit_file(&repo, "leaf.txt", "base\n").await;
+        run(&repo, &["branch", &format!("{branch}-base")]).await;
+        let checkout = if linked {
+            let wt = g.path().join("leaf-wt").to_string_lossy().into_owned();
+            run(&repo, &["worktree", "add", "-q", "--detach", &wt, &full]).await;
+            wt
+        } else {
+            run(&repo, &["switch", "-q", "--detach", &full]).await;
+            repo.clone()
+        };
+        let variant_ref = super::branch_full_ref(variant).unwrap();
+        run(&checkout, &["symbolic-ref", "HEAD", &variant_ref]).await;
+        if !is_aliased(&repo, variant).await {
+            return None;
+        }
+        Some((g, repo, checkout, tip))
+    }
+
+    /// Asserts nothing was written through `variant`: `branch` is still listed by its own
+    /// spelling, at `tip`, with its upstream config, and no `variant` ref is listed.
+    async fn assert_leaf_variant_untouched(
+        repo: &str,
+        branch: &str,
+        variant: &str,
+        tip: &str,
+        outcome: &str,
+    ) {
+        let listed = run(
+            repo,
+            &["for-each-ref", "--format=%(refname)", "refs/heads/"],
+        )
+        .await;
+        let full = super::branch_full_ref(branch).unwrap();
+        assert!(listed.lines().any(|l| l == full), "{listed}\n{outcome}");
+        assert_eq!(
+            exact_branch_tip(repo, branch).await.unwrap().as_deref(),
+            Some(tip),
+            "{outcome}"
+        );
+        assert_eq!(
+            exact_branch_tip(repo, variant).await.unwrap(),
+            None,
+            "{outcome}"
+        );
+        for (key, value) in [("remote", "origin"), ("merge", full.as_str())] {
+            let got = run(
+                repo,
+                &["config", "--get", &format!("branch.{branch}.{key}")],
+            )
+            .await;
+            assert_eq!(got.trim(), value, "{outcome}");
+        }
+    }
+
+    /// A linked worktree on `Leafheld` holds the stored `leafheld` and its HEAD is at the
+    /// tip, but a merge there would write `refs/heads/Leafheld`: renaming a loose-only
+    /// `leafheld`, or leaving a packed one behind beside a new twin. The update refuses with
+    /// the other-spelling sentence. Returns early on a case-sensitive filesystem or a
+    /// non-files ref backend. The holder arm mints a marker under the process-wide root
+    /// override, so the branch is one no other test uses.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn update_branch_from_never_merges_through_a_leaf_variant_holder() {
+        for packed in [false, true] {
+            let Some((_g, repo, wt, tip)) = leaf_variant_fixture(
+                &format!("leaf-holder-{packed}"),
+                "leafheld",
+                "Leafheld",
+                true,
+                packed,
+            )
+            .await
+            else {
+                return;
+            };
+            let (_serialized, _override, _root) = holder_marker_root(&repo);
+            let outcome = update_branch_from(
+                &AppState::default(),
+                &repo,
+                "leafheld",
+                "leafheld-base",
+                &HashSet::new(),
+                None,
+            )
+            .await;
+            let shown = format!("packed {packed}: {outcome:?}");
+            assert_leaf_variant_untouched(&repo, "leafheld", "Leafheld", &tip, &shown).await;
+            let Err(err) = &outcome else {
+                panic!("{shown}");
+            };
+            let holder = super::worktree_holding_branch_checked(&repo, "leafheld")
+                .await
+                .unwrap()
+                .unwrap();
+            let message = expect_branch_held(err, "moved", &holder, "leafheld");
+            assert_eq!(
+                message,
+                super::other_spelling_message(&holder, "Leafheld", "leafheld")
+            );
+            assert_eq!(full_ref_tip(&wt, "HEAD").await, Some(tip), "{shown}");
+        }
+    }
+
+    /// The main checkout on `Leafhere` holds the stored `leafhere`, so the update would
+    /// merge in place and write `refs/heads/Leafhere`, renaming the branch: it refuses
+    /// with the other-spelling sentence instead. Returns early on a case-sensitive
+    /// filesystem or a non-files ref backend.
+    #[tokio::test]
+    async fn update_branch_from_never_merges_in_place_through_a_leaf_variant() {
+        let Some((_g, repo, _, tip)) =
+            leaf_variant_fixture("leaf-in-place", "leafhere", "Leafhere", false, false).await
+        else {
+            return;
+        };
+        let outcome = update_branch_from(
+            &AppState::default(),
+            &repo,
+            "leafhere",
+            "leafhere-base",
+            &HashSet::new(),
+            None,
+        )
+        .await;
+        let shown = format!("{outcome:?}");
+        assert_leaf_variant_untouched(&repo, "leafhere", "Leafhere", &tip, &shown).await;
+        let expected = super::other_spelling_message(&repo, "Leafhere", "leafhere");
+        assert!(
+            matches!(&outcome, Err(AppError::Command(m)) if *m == expected),
+            "{shown}"
+        );
+        assert_eq!(full_ref_tip(&repo, "HEAD").await, Some(tip));
+        assert_eq!(run(&repo, &["status", "--porcelain"]).await.trim(), "");
+    }
+
+    /// The stored loose `feat`, with a linked worktree on its case variant `Feat` stopped
+    /// mid-rebase onto the main branch, so the rebase records `refs/heads/Feat` and the
+    /// worktree lists as detached. `ahead` descends from `feat`; `aside` has diverged from
+    /// it. Returns (guard, repo, worktree, feat's tip), or `None` where `Feat` does not
+    /// read `feat`'s loose file (a case-sensitive filesystem, or a non-files ref backend).
+    async fn variant_rebase_fixture(
+        tag: &str,
+    ) -> Option<(tempfile::TempDir, String, String, String)> {
+        let (g, repo, seed, _head) = delete_fixture(tag).await;
+        if !is_aliased(&repo, "Feat").await {
+            return None;
+        }
+        let main = run(&repo, &["symbolic-ref", "--short", "HEAD"]).await;
+        let main = main.trim();
+        for (branch, from, file, body) in [
+            ("feat", "feat", "a.txt", "feat\n"),
+            ("ahead", "feat", "b.txt", "ahead\n"),
+            ("aside", seed.as_str(), "c.txt", "aside\n"),
+        ] {
+            if branch == from {
+                run(&repo, &["switch", "-q", branch]).await;
+            } else {
+                run(&repo, &["switch", "-q", "-c", branch, from]).await;
+            }
+            commit_file(&repo, file, body).await;
+        }
+        run(&repo, &["switch", "-q", main]).await;
+        let feat = tip(&repo, "feat").await;
+        let wt = g.path().join("rebase-wt").to_string_lossy().into_owned();
+        run(&repo, &["worktree", "add", "-q", "--detach", &wt, "feat"]).await;
+        run(&wt, &["symbolic-ref", "HEAD", "refs/heads/Feat"]).await;
+        let rebase = run_git_raw(Some(&wt), &["rebase", main], TEST_GIT_HANG_GUARD)
+            .await
+            .unwrap();
+        assert_ne!(
+            rebase.code, 0,
+            "fixture sanity: the rebase stops on a conflict"
+        );
+        let head_name = run(&wt, &["rev-parse", "--git-path", "rebase-merge/head-name"]).await;
+        let head_name = std::path::Path::new(&wt).join(head_name.trim());
+        assert_eq!(
+            std::fs::read_to_string(head_name).unwrap().trim(),
+            "refs/heads/Feat",
+            "fixture sanity: the rebase records the variant"
+        );
+        Some((g, repo, wt, feat))
+    }
+
+    /// Asserts the update was refused by the rebase recorded on `Feat`, `feat` is where it
+    /// was, and the rebase is still stopped.
+    async fn assert_refused_by_variant_rebase(
+        outcome: crate::error::AppResult<UpdateBranchOutcome>,
+        repo: &str,
+        wt: &str,
+        feat: &str,
+    ) {
+        assert!(
+            matches!(&outcome, Err(AppError::Command(m)) if m.starts_with("feat is being rebased in the worktree at ")
+                && m.ends_with(" — finish or abort that rebase before updating feat.")),
+            "{outcome:?}"
+        );
+        assert_eq!(tip(repo, "feat").await, feat, "the ref is unmoved");
+        assert!(crate::git::ops::op_state(wt).await.unwrap().rebasing);
+    }
+
+    /// A fast-forward of `feat` while a rebase is stopped on its case variant `Feat`:
+    /// git's own `fetch` test is keyed on spelling and would move the ref, so the update
+    /// refuses first. Returns early on a case-sensitive filesystem or a non-files ref
+    /// backend.
+    #[tokio::test]
+    async fn update_branch_from_refuses_a_fast_forward_under_a_variant_rebase() {
+        let Some((_g, repo, wt, feat)) = variant_rebase_fixture("update-ff-variant").await else {
+            return;
+        };
+        let outcome = update_branch_from(
+            &AppState::default(),
+            &repo,
+            "feat",
+            "ahead",
+            &HashSet::new(),
+            None,
+        )
+        .await;
+        assert_refused_by_variant_rebase(outcome, &repo, &wt, &feat).await;
+    }
+
+    /// The diverged twin: the throwaway checkout's merge would move `feat` under the
+    /// rebase stopped on `Feat`, so the update refuses before the `worktree add`. The
+    /// marker root is overridden in case the arm runs. Returns early on a case-sensitive
+    /// filesystem or a non-files ref backend.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn update_branch_from_refuses_a_diverged_merge_under_a_variant_rebase() {
+        let Some((_g, repo, wt, feat)) = variant_rebase_fixture("update-merge-variant").await
+        else {
+            return;
+        };
+        let (_serialized, _override, _root) = holder_marker_root(&repo);
+        let outcome = update_branch_from(
+            &AppState::default(),
+            &repo,
+            "feat",
+            "aside",
+            &HashSet::new(),
+            None,
+        )
+        .await;
+        assert_refused_by_variant_rebase(outcome, &repo, &wt, &feat).await;
+    }
+
+    /// The reftable arm over each layout: only git's reftable layout (a `refs/heads` stub
+    /// file beside a `reftable/tables.list` file) reads as reftable and never aliases;
+    /// every near miss, a missing `refs` included, answers as the disk folds (true on a
+    /// case-insensitive one, and for a missing `refs` on any). A probe the OS can't run
+    /// (a path with a NUL) is the `Err`, never "can alias".
+    #[test]
+    fn refs_can_alias_at_reads_reftable_only_from_its_layout() {
+        use super::{is_reftable_store, refs_can_alias_at, refs_dir_folds_case};
+        // `heads`: "file", "dir" or "" (no `refs` at all); `tables`: "file", "dir" (a
+        // `tables.list` directory), "empty" (a bare `reftable` folder) or "".
+        let (_g, base) = temp_base("reftable-layout");
+        let layout = |name: &str, heads: &str, tables: &str| {
+            let common = base.join(name);
+            std::fs::create_dir_all(&common).unwrap();
+            let refs = common.join("refs");
+            match heads {
+                "file" => {
+                    std::fs::create_dir_all(&refs).unwrap();
+                    std::fs::write(refs.join("heads"), "stub\n").unwrap();
+                }
+                "dir" => std::fs::create_dir_all(refs.join("heads")).unwrap(),
+                _ => {}
+            }
+            let reftable = common.join("reftable");
+            match tables {
+                "file" => {
+                    std::fs::create_dir_all(&reftable).unwrap();
+                    std::fs::write(reftable.join("tables.list"), "").unwrap();
+                }
+                "dir" => std::fs::create_dir_all(reftable.join("tables.list")).unwrap(),
+                "empty" => std::fs::create_dir_all(&reftable).unwrap(),
+                _ => {}
+            }
+            common
+        };
+        let common = layout("reftable", "file", "file");
+        assert!(is_reftable_store(&common));
+        assert!(!refs_can_alias_at(&common).unwrap());
+        for (name, heads, tables) in [
+            ("stray-tables", "dir", "file"),
+            ("stub-only", "file", ""),
+            ("files", "dir", ""),
+            ("empty-reftable", "dir", "empty"),
+            ("stub-empty-reftable", "file", "empty"),
+            ("tables-dir", "file", "dir"),
+            ("no-refs", "", "file"),
+        ] {
+            let common = layout(name, heads, tables);
+            assert!(!is_reftable_store(&common), "{name}");
+            assert_eq!(
+                refs_can_alias_at(&common).unwrap(),
+                refs_dir_folds_case(&common).unwrap(),
+                "{name}"
+            );
+        }
+        assert!(refs_can_alias_at(&base.join("no-refs")).unwrap());
+        assert!(refs_can_alias_at(&base.join("bad\0name")).is_err());
+    }
+
+    /// A reftable repository never aliases ref names, on any disk: an unborn checkout on
+    /// `Feat` does not hold the stored `feat`, and the case twin `Topic` beside `topic`
+    /// passes the bare-move gate at its own tip. Returns early when this git can't create
+    /// a reftable repository.
+    #[tokio::test]
+    async fn a_reftable_repository_never_aliases_ref_names() {
+        let (_g, base) = temp_base("reftable-alias");
+        let repo = base.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let repo = repo.to_string_lossy().into_owned();
+        let init = run_git_raw(
+            Some(&repo),
+            &["init", "-q", "--ref-format=reftable"],
+            TEST_GIT_HANG_GUARD,
+        )
+        .await
+        .unwrap();
+        if init.code != 0 {
+            eprintln!("note: this git can't create a reftable repo; skipping");
+            return;
+        }
+        run(&repo, &["config", "user.email", "t@t.local"]).await;
+        run(&repo, &["config", "user.name", "T"]).await;
+        commit_file(&repo, "a.txt", "seed\n").await;
+        let seed = full_ref_tip(&repo, "HEAD").await.unwrap();
+        run(&repo, &["branch", "feat"]).await;
+        assert!(!super::refs_can_alias(&repo).await);
+
+        let wt = base.join("unborn-wt").to_string_lossy().into_owned();
+        run(&repo, &["worktree", "add", "-q", "--detach", &wt]).await;
+        run(&wt, &["symbolic-ref", "HEAD", "refs/heads/Feat"]).await;
+        assert!(!super::refs_can_alias(&wt).await);
+        assert!(!super::holds_branch(&repo, "Feat", "feat").await);
+        assert_eq!(
+            super::worktree_holding_branch_checked(&repo, "feat")
+                .await
+                .unwrap(),
+            None
+        );
+
+        run(&repo, &["branch", "topic"]).await;
+        commit_file(&repo, "b.txt", "next\n").await;
+        let next = full_ref_tip(&repo, "HEAD").await.unwrap();
+        run(&repo, &["branch", "Topic"]).await;
+        assert!(matches!(
+            super::branch_spelling(&repo, "Topic", true).await.unwrap(),
+            super::BranchSpelling::Twin { .. }
+        ));
+        assert_eq!(
+            super::bare_move_tip(&repo, "Topic").await.unwrap(),
+            Some(next)
+        );
+        assert_eq!(
+            super::bare_move_tip(&repo, "topic").await.unwrap(),
+            Some(seed)
+        );
+    }
+
+    /// The in-place verdict: the exact name merges; another spelling `holds_branch` accepts
+    /// merges only where the store's names alias and HEAD is the branch's tip, is another
+    /// branch where they can't, and is refused where HEAD is elsewhere or unresolved.
+    #[test]
+    fn in_place_gate_merges_another_spelling_only_where_names_alias_at_the_tip() {
+        use super::{in_place_gate, InPlace};
+        let (a, b) = (Some("a"), Some("b"));
+        for (exact, holds, alias, head, tip, want) in [
+            (true, true, false, None, None, InPlace::Merge),
+            (false, false, true, a, a, InPlace::NotHeld),
+            (false, true, false, a, a, InPlace::NotHeld),
+            (false, true, true, a, b, InPlace::Moved),
+            (false, true, true, None, None, InPlace::Moved),
+            (false, true, true, None, a, InPlace::Moved),
+            (false, true, true, a, a, InPlace::Merge),
+        ] {
+            assert_eq!(
+                in_place_gate(exact, holds, alias, head, tip),
+                want,
+                "exact {exact} holds {holds} alias {alias} head {head:?} tip {tip:?}"
+            );
+        }
+    }
+
+    /// In a reftable repository `Topic/x` and `topic/x` are two branches: the strict alias
+    /// read and [`super::spelling_reaches_branch`] both say so, and with HEAD on `Topic/x`
+    /// an update of `topic/x` falls through to the requested branch, which moves alone;
+    /// `Topic/x`, HEAD and the tree are unchanged. `holds_branch` already answers false
+    /// here, so the in-place gate's conjuncts are left to its truth table. Returns early
+    /// when this git can't create a reftable repository.
+    #[tokio::test]
+    async fn update_branch_from_updates_the_requested_branch_beside_a_folder_variant_where_names_cannot_alias(
+    ) {
+        let (_g, base) = temp_base("reftable-in-place");
+        let repo = base.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let repo = repo.to_string_lossy().into_owned();
+        let init = run_git_raw(
+            Some(&repo),
+            &["init", "-q", "--ref-format=reftable"],
+            TEST_GIT_HANG_GUARD,
+        )
+        .await
+        .unwrap();
+        if init.code != 0 {
+            eprintln!("note: this git can't create a reftable repo; skipping");
+            return;
+        }
+        run(&repo, &["config", "user.email", "t@t.local"]).await;
+        run(&repo, &["config", "user.name", "T"]).await;
+        commit_file(&repo, "a.txt", "seed\n").await;
+        let seed = full_ref_tip(&repo, "HEAD").await.unwrap();
+        run(&repo, &["branch", "topic/x"]).await;
+        run(&repo, &["switch", "-q", "-c", "up"]).await;
+        commit_file(&repo, "u.txt", "up\n").await;
+        let up = full_ref_tip(&repo, "HEAD").await.unwrap();
+        run(&repo, &["switch", "-q", "-c", "Topic/x", &seed]).await;
+        commit_file(&repo, "t.txt", "mine\n").await;
+        let mine = full_ref_tip(&repo, "HEAD").await.unwrap();
+        assert!(!super::refs_can_alias_strict(&repo).await.unwrap());
+        assert!(!super::spelling_reaches_branch(&repo, "Topic/x", "topic/x")
+            .await
+            .unwrap());
+
+        let outcome = update_branch_from(
+            &AppState::default(),
+            &repo,
+            "topic/x",
+            "up",
+            &HashSet::new(),
+            None,
+        )
+        .await;
+        assert!(outcome.is_ok(), "{outcome:?}");
+        assert_eq!(full_ref_tip(&repo, "refs/heads/topic/x").await, Some(up));
+        assert_eq!(
+            full_ref_tip(&repo, "refs/heads/Topic/x").await,
+            Some(mine.clone())
+        );
+        assert_eq!(full_ref_tip(&repo, "HEAD").await, Some(mine));
+        assert_eq!(
+            run(&repo, &["symbolic-ref", "HEAD"]).await.trim(),
+            "refs/heads/Topic/x"
+        );
+        assert!(!std::path::Path::new(&repo).join("u.txt").exists());
+        assert_eq!(run(&repo, &["status", "--porcelain"]).await.trim(), "");
+    }
+
+    /// The update names `Chore/z` while `chore/z`, checked out here, is stored packed only,
+    /// which no other spelling reads: the unknown-branch refusal, and the stored ref, HEAD
+    /// and the tree are unchanged. Returns early on a case-sensitive filesystem or a
+    /// non-files ref backend.
+    #[tokio::test]
+    async fn update_branch_from_never_swaps_in_a_packed_only_stored_spelling() {
+        let Some((_g, repo, checkout, z1, _up)) =
+            held_spelling_fixture("update-packed-spelling", "chore", "chore/z", false).await
+        else {
+            return;
+        };
+        run(&repo, &["pack-refs", "--all"]).await;
+        let outcome = update_branch_from(
+            &AppState::default(),
+            &repo,
+            "Chore/z",
+            "up",
+            &HashSet::new(),
+            None,
+        )
+        .await;
+        assert_eq!(
+            exact_branch_tip(&repo, "chore/z").await.unwrap(),
+            Some(z1.clone())
+        );
+        assert_eq!(full_ref_tip(&checkout, "HEAD").await, Some(z1));
+        assert_eq!(run(&checkout, &["status", "--porcelain"]).await.trim(), "");
+        assert!(
+            matches!(&outcome, Err(AppError::InvalidArgument(m))
+                if m == "unknown branch: Chore/z"),
+            "{outcome:?}"
+        );
+    }
+
+    /// The classifier reads the packed-twin fixture as twins (and a third spelling, which
+    /// git reads through the loose twin, as folded twins), and the disk probe says refs
+    /// can alias here whatever `core.ignorecase` says, so the bare-move gate refuses both
+    /// twins with the key set false too (the move itself is not run). Returns early on a
+    /// case-sensitive filesystem or a non-files ref backend.
+    #[tokio::test]
+    async fn bare_move_gate_refuses_a_twin_where_the_disk_folds_case() {
+        let Some((_g, repo, seed, _tip, _up)) = packed_twin_fixture("twin-gate", false).await
+        else {
+            return;
+        };
+        assert_eq!(
+            super::branch_spelling(&repo, "Feat", true).await.unwrap(),
+            super::BranchSpelling::Twin {
+                tip: seed.clone(),
+                twin: "feat".to_string()
+            }
+        );
+        assert_eq!(
+            super::branch_spelling(&repo, "Feat", false).await.unwrap(),
+            super::BranchSpelling::Own { tip: seed.clone() }
+        );
+        for find_twin in [false, true] {
+            assert_eq!(
+                super::branch_spelling(&repo, "FEAT", find_twin)
+                    .await
+                    .unwrap(),
+                super::BranchSpelling::FoldedTwins {
+                    first: "Feat".to_string(),
+                    second: "feat".to_string()
+                },
+                "find_twin {find_twin}"
+            );
+        }
+        assert!(matches!(
+            super::bare_move_tip(&repo, "FEAT").await,
+            Err(AppError::Command(m)) if m == TWIN_REFUSAL
+        ));
+        assert_eq!(
+            super::branch_spelling(&repo, "UP", false).await.unwrap(),
+            super::BranchSpelling::StoredAs("up".to_string())
+        );
+        assert!(matches!(
+            super::bare_move_tip(&repo, "Feat").await,
+            Err(AppError::Command(m)) if m == TWIN_REFUSAL
+        ));
+        assert!(super::bare_move_tip(&repo, "up").await.unwrap().is_some());
+        assert!(super::refs_can_alias(&repo).await);
+        run(&repo, &["config", "core.ignorecase", "false"]).await;
+        assert!(super::refs_can_alias(&repo).await);
+        for name in ["Feat", "feat"] {
+            assert!(
+                matches!(
+                    super::bare_move_tip(&repo, name).await,
+                    Err(AppError::Command(m)) if m.contains("differ only in letter case")
+                ),
+                "{name}"
+            );
+        }
+    }
+
+    /// A twin created at the pinned commit while the throwaway worktree materialized:
+    /// git's old-value check can't tell it from the pinned tip, so the verify refuses it as
+    /// a twin, nothing is merged, both refs stand and the worktree is torn down. Driven
+    /// through `merge_diverged_in_worktree` with the twin made before the call, since no
+    /// seam stops between its add and its verify. Returns early on a case-sensitive
+    /// filesystem or a non-files ref backend.
+    #[tokio::test]
+    async fn update_diverged_arm_refuses_a_twin_created_at_the_pinned_commit() {
+        let (_guard, repo, repo_s, main) = diverged_repo("update-twin-window").await;
+        run(&repo_s, &["pack-refs", "--all"]).await;
+        let feature_tip = full_ref_tip(&repo_s, "refs/heads/feature").await.unwrap();
+        let main_tip = full_ref_tip(&repo_s, &main).await.unwrap();
+        // Loose at another commit first, so raw reads show whether the two spellings share
+        // a file, then moved onto the pinned commit.
+        run(&repo_s, &["update-ref", "refs/heads/Feature", &main_tip]).await;
+        let shown = run(
+            &repo_s,
+            &["show-ref", "--verify", "--hash", "refs/heads/feature"],
+        )
+        .await;
+        let listed = run(
+            &repo_s,
+            &[
+                "for-each-ref",
+                "--format=%(objectname)",
+                "refs/heads/feature",
+            ],
+        )
+        .await;
+        if shown.trim() != main_tip || listed.trim() != feature_tip {
+            return;
+        }
+        run(
+            &repo_s,
+            &["update-ref", "refs/heads/Feature", &feature_tip, &main_tip],
+        )
+        .await;
+
+        let tmp = repo
+            .parent()
+            .expect("the repo lives under the temp base")
+            .join("twin-window-wt");
+        let tmp_s = tmp.to_string_lossy().into_owned();
+        let pins = UpdatePins {
+            branch_tip: feature_tip.clone(),
+            base_sha: main_tip,
+        };
+        let result = merge_diverged_in_worktree(
+            &AppState::default(),
+            &repo_s,
+            &tmp_s,
+            "feature",
+            &main,
+            &pins,
+            None,
+        )
+        .await;
+        let refs = run(
+            &repo_s,
+            &[
+                "for-each-ref",
+                "--format=%(refname) %(objectname)",
+                "refs/heads/",
+            ],
+        )
+        .await;
+        assert!(
+            refs.contains(&format!("refs/heads/feature {feature_tip}")),
+            "{refs}"
+        );
+        assert!(
+            refs.contains(&format!("refs/heads/Feature {feature_tip}")),
+            "{refs}"
+        );
+        assert!(
+            matches!(&result, Err(AppError::Command(m))
+                if m == "feature and Feature differ only in letter case, which this disk \
+                    can't keep apart. Rename one of them, then try again."),
+            "{result:?}"
+        );
+        let list = run(&repo_s, &["worktree", "list", "--porcelain"]).await;
+        assert_worktree_unregistered(&list, &repo, "twin-window-wt");
+        assert!(!tmp.exists(), "and its directory is gone");
+    }
+
+    /// The HEAD compare, alone: an entry that keeps its path and branch line but whose HEAD
+    /// changed counts as moved only when it was at the deleted tip; a new worktree on an
+    /// unrelated branch and a bare entry don't.
+    #[test]
+    fn head_moved_in_reads_a_changed_head_under_an_unchanged_branch_line() {
+        use super::{head_moved_in, ListedHead};
+        let entry = |path: &str, head: Option<&str>, branch: Option<&str>| ListedHead {
+            path: path.to_string(),
+            head: head.map(str::to_string),
+            branch: branch.map(str::to_string),
+        };
+        let before = vec![
+            entry("/r", Some("a"), Some("refs/heads/main")),
+            entry("/bare", None, None),
+        ];
+        let moved = vec![
+            entry("/r", Some("b"), Some("refs/heads/main")),
+            entry("/bare", None, None),
+        ];
+        use super::HeadMove;
+        assert_eq!(
+            head_moved_in(&before, &moved, "feat", "a"),
+            Some(("/r", HeadMove::Moved))
+        );
+        assert_eq!(head_moved_in(&before, &moved, "feat", "t"), None);
+        // One stanza that both arrived and moved is named as arrived.
+        let both = vec![
+            entry("/r", Some("b"), Some("refs/heads/Feat")),
+            entry("/bare", None, None),
+        ];
+        assert_eq!(
+            head_moved_in(&before, &both, "feat", "a"),
+            Some(("/r", HeadMove::Arrived))
+        );
+        // Across stanzas an arrival outranks an earlier stanza that only moved.
+        let before_two = vec![
+            entry("/r", Some("a"), Some("refs/heads/main")),
+            entry("/s", Some("c"), Some("refs/heads/other")),
+        ];
+        let across = vec![
+            entry("/r", Some("b"), Some("refs/heads/main")),
+            entry("/s", Some("c"), Some("refs/heads/feat")),
+        ];
+        assert_eq!(
+            head_moved_in(&before_two, &across, "feat", "a"),
+            Some(("/s", HeadMove::Arrived))
+        );
+        let added = vec![
+            entry("/r", Some("a"), Some("refs/heads/main")),
+            entry("/bare", None, None),
+            entry("/other", Some("c"), Some("refs/heads/other")),
+        ];
+        assert_eq!(head_moved_in(&before, &added, "feat", "a"), None);
+        let bare_new = vec![
+            entry("/r", Some("a"), Some("refs/heads/main")),
+            entry("/bare", None, None),
+            entry("/bare2", None, None),
+        ];
+        assert_eq!(head_moved_in(&before, &bare_new, "feat", "a"), None);
+    }
+
+    /// The packed-twin shape in a sibling, detached at `feat`'s tip (its HEAD then reads
+    /// `Feat`'s packed ref after the delete) or at the seed (its HEAD reads the same
+    /// commit, only its branch line changes) until it lands on `Feat` after the first
+    /// guard pass: the delete is put back with the sibling's refusal, and its HEAD resolves
+    /// as before. Returns early on a case-sensitive filesystem or a non-files ref backend.
+    #[tokio::test]
+    async fn delete_branch_puts_back_the_loose_twin_under_a_packed_twin_sibling() {
+        for detached_at_tip in [true, false] {
+            let Some((g, repo, seed, tip, _up)) = packed_twin_fixture("del-twin-sib", false).await
+            else {
+                return;
+            };
+            let start = if detached_at_tip { tip.clone() } else { seed };
+            let wt = g.path().join("twin-wt").to_string_lossy().into_owned();
+            run(&repo, &["worktree", "add", "-q", "--detach", &wt, &start]).await;
+            let hook = git_at_phase(
+                DeletePhase::BeforeDelete,
+                &wt,
+                &["symbolic-ref", "HEAD", "refs/heads/Feat"],
+            );
+            let err = DELETE_PHASE_HOOK
+                .scope(
+                    hook,
+                    delete(&AppState::default(), &repo, "feat", Some(&tip)),
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(&err, AppError::Command(m)
+                    if m.starts_with("feat is checked out in the worktree at ")
+                        && m.contains("twin-wt")),
+                "at tip {detached_at_tip}: {err:?}"
+            );
+            assert_eq!(
+                exact_branch_tip(&repo, "feat").await.unwrap(),
+                Some(tip.clone())
+            );
+            assert_eq!(full_ref_tip(&wt, "HEAD").await, Some(tip));
+        }
+    }
+
+    /// A worktree added on `Feat` after the first guard pass reads `feat`'s loose file:
+    /// the second pass sees a new checkout on a case variant of the name, so the delete is
+    /// put back with that worktree's refusal. Returns early on a case-sensitive filesystem
+    /// or a non-files ref backend.
+    #[tokio::test]
+    async fn delete_branch_puts_back_the_loose_twin_under_a_worktree_added_on_its_twin() {
+        let Some((g, repo, _seed, tip, _up)) = packed_twin_fixture("del-twin-add", false).await
+        else {
+            return;
+        };
+        let wt = g.path().join("added-wt").to_string_lossy().into_owned();
+        let hook = git_at_phase(
+            DeletePhase::BeforeDelete,
+            &repo,
+            &["worktree", "add", "-q", &wt, "Feat"],
+        );
+        let err = DELETE_PHASE_HOOK
+            .scope(
+                hook,
+                delete(&AppState::default(), &repo, "feat", Some(&tip)),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, AppError::Command(m)
+                if m.starts_with("feat is checked out in the worktree at ")
+                    && m.contains("added-wt")),
+            "{err:?}"
+        );
+        assert_eq!(
+            exact_branch_tip(&repo, "feat").await.unwrap(),
+            Some(tip.clone())
+        );
+        assert_eq!(full_ref_tip(&wt, "HEAD").await, Some(tip));
+    }
+
+    /// A bisect started on `Feat`, a real twin with its own loose ref beside the packed
+    /// `feat`: the recorded spelling resolves to not holding, so the operation check
+    /// clears `feat` while it still refuses `Feat`. On a case-sensitive filesystem these
+    /// are two ordinary branches, the same answers.
+    #[tokio::test]
+    async fn operation_check_passes_a_recorded_twin_that_reads_its_own_ref() {
+        let (_g, repo, _feat, _head) = delete_fixture("op-twin-bisect").await;
+        run(&repo, &["pack-refs", "--all"]).await;
+        run(&repo, &["switch", "-q", "-c", "Feat"]).await;
+        for file in ["t1.txt", "t2.txt", "t3.txt"] {
+            std::fs::write(std::path::Path::new(&repo).join(file), "t\n").unwrap();
+            run(&repo, &["add", "-A"]).await;
+            run(&repo, &["commit", "-qm", file]).await;
+        }
+        let twin = exact_branch_tip(&repo, "Feat").await.unwrap();
+        assert!(twin.is_some(), "fixture sanity");
+        assert_eq!(super::shown_branch_tip(&repo, "Feat").await.unwrap(), twin);
+        run(&repo, &["bisect", "start", "HEAD", "HEAD~3"]).await;
+        let start = std::path::Path::new(&repo).join(".git/BISECT_START");
+        assert_eq!(
+            std::fs::read_to_string(start).unwrap().trim_end(),
+            "Feat",
+            "fixture sanity"
+        );
+        assert_eq!(
+            super::branch_operation_refusal(&repo, "feat", "deleting")
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            super::branch_operation_refusal(&repo, "Feat", "deleting")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("Feat is being bisected here — end that bisect (git bisect reset) before deleting Feat.")
+        );
+    }
+
+    /// A tip read that fails leaves the rewrite verdict unknown, as every other failed
+    /// read there does: the hook breaks `packed-refs` as the `for-each-ref` spawns.
+    #[tokio::test]
+    async fn rewrite_status_answers_unknown_when_the_tip_read_fails() {
+        let (_g, repo, _feat, _head) = delete_fixture("rewrite-tip-fails").await;
+        // A local upstream, so the upstream reads answer and the tip read is reached.
+        let current = current_branch_name(&repo).await.unwrap().unwrap();
+        run(&repo, &["config", "branch.feat.remote", "."]).await;
+        let merge = super::branch_full_ref(&current).unwrap();
+        run(&repo, &["config", "branch.feat.merge", &merge]).await;
+        let packed = std::path::Path::new(&repo).join(".git/packed-refs");
+        let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = Arc::clone(&fired);
+        let hook = Arc::new(move |args: &[&str]| {
+            if args.first() == Some(&"for-each-ref") {
+                std::fs::write(&packed, "garbage line\n").unwrap();
+                flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+
+        let status = GIT_SPAWN_LOG
+            .scope(hook, branch_rewrite_status(&repo, "feat"))
+            .await;
+        assert!(
+            fired.load(std::sync::atomic::Ordering::SeqCst),
+            "the tip read ran"
+        );
+        assert_eq!(
+            serde_json::to_value(status.unwrap()).unwrap(),
+            serde_json::to_value(BranchRewriteStatus::unknown()).unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn delete_branch_refuses_the_checked_out_branch() {
+        let (_g, repo, _feat, head) = delete_fixture("del-current").await;
+        let current = current_branch_name(&repo).await.unwrap().unwrap();
+
+        let err = delete(&AppState::default(), &repo, &current, None)
+            .await
+            .unwrap_err();
+        let expected = format!(
+            "{current} is checked out here — switch to another branch before deleting {current}."
+        );
+        assert!(
+            matches!(&err, AppError::Command(m) if *m == expected),
+            "{err:?}"
+        );
+        assert_eq!(local_tip(&repo, &current).await, head);
+    }
+
+    /// A linked worktree stopped mid-rebase of the branch reads as detached, so only the
+    /// app's own rebase guard stands between it and the delete. The reset's twin keeps
+    /// its own verb.
+    #[tokio::test]
+    async fn delete_branch_refuses_a_branch_being_rebased_in_a_worktree() {
+        let (_base, base) = temp_base("del-rebasing");
+        let (branch, up) = ("feature-del-rebasing", "up-del-rebasing");
+        let (repo_s, _fork, target) = diverged_local_upstream(&base, branch, up, 1).await;
+        let wt_s = base.join("wt").to_string_lossy().into_owned();
+        run(&repo_s, &["worktree", "add", "-q", &wt_s, branch]).await;
+        let rebase = run_git_raw(Some(&wt_s), &["rebase", up], TEST_GIT_HANG_GUARD)
+            .await
+            .unwrap();
+        assert_ne!(rebase.code, 0, "fixture sanity: the rebase stops");
+        let local = local_tip(&repo_s, branch).await;
+
+        let state = AppState::default();
+        let err = delete(&state, &repo_s, branch, None).await.unwrap_err();
+        assert!(
+            matches!(&err, AppError::Command(m) if m.contains("is being rebased")
+                && m.ends_with(&format!("finish or abort that rebase before deleting {branch}."))),
+            "{err:?}"
+        );
+        assert_eq!(local_tip(&repo_s, branch).await, local, "the ref is intact");
+
+        let err = branch_reset_to_upstream(&state, &repo_s, branch, &target, &local)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, AppError::Command(m)
+                if m.ends_with(&format!("finish or abort that rebase before resetting {branch}."))),
+            "{err:?}"
+        );
+    }
+
+    /// A marker keeps the name's own whitespace, so `tr\u{a0}` (or a bisect's leading
+    /// `\u{a0}lead`) matches only itself. The markers are hand-written, so no ref with
+    /// such a name is needed.
+    #[tokio::test]
+    async fn operation_refusal_keeps_non_ascii_whitespace_in_marker_names() {
+        let (_base, base) = temp_base("op-refusal-nbsp");
+        let repo = base.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let repo_s = repo.to_string_lossy().into_owned();
+        init_repo(&repo_s, "a.txt").await;
+        let oid = full_ref_tip(&repo_s, "HEAD").await.unwrap();
+        let head_name = "refs/heads/tr\u{a0}\n".to_string();
+        let cases = [
+            (
+                "rebase-merge/head-name",
+                head_name.clone(),
+                "tr\u{a0}",
+                "tr",
+                "is being rebased",
+            ),
+            (
+                "rebase-apply/head-name",
+                head_name,
+                "tr\u{a0}",
+                "tr",
+                "is being rebased",
+            ),
+            (
+                "rebase-merge/update-refs",
+                format!("refs/heads/tr\u{a0}\n{oid}\n{oid}\n"),
+                "tr\u{a0}",
+                "tr",
+                "is part of a rebase",
+            ),
+            (
+                "BISECT_START",
+                "\u{a0}lead\n".to_string(),
+                "\u{a0}lead",
+                "lead",
+                "is being bisected",
+            ),
+        ];
+        for (marker, body, named, trimmed, what) in cases {
+            let path = repo.join(".git").join(marker);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, body).unwrap();
+            let hit = super::branch_operation_refusal(&repo_s, named, "deleting")
+                .await
+                .unwrap();
+            assert!(
+                hit.as_deref()
+                    .is_some_and(|m| m.starts_with(&format!("{named} {what} here"))),
+                "{marker}: {hit:?}"
+            );
+            let miss = super::branch_operation_refusal(&repo_s, trimmed, "deleting")
+                .await
+                .unwrap();
+            assert_eq!(miss, None, "{marker}");
+            std::fs::remove_file(&path).unwrap();
+        }
+    }
+
+    /// A worktree that checks the branch out after the pre-hold probe is caught by the
+    /// probe under the hold.
+    #[tokio::test]
+    async fn delete_branch_refuses_a_checkout_made_after_the_first_probe() {
+        let (g, repo, feat, _head) = delete_fixture("del-late-checkout").await;
+        let wt = g.path().join("wt").to_string_lossy().into_owned();
+        let hook = git_at_phase(
+            DeletePhase::BeforeGuards,
+            &repo,
+            &["worktree", "add", "-q", &wt, "feat"],
+        );
+
+        let state = AppState::default();
+        let err = DELETE_PHASE_HOOK
+            .scope(hook, delete(&state, &repo, "feat", None))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, AppError::Command(m)
+                if m.starts_with("feat is checked out in the worktree at")
+                    && m.ends_with("before deleting feat.")),
+            "{err:?}"
+        );
+        assert_eq!(full_ref_tip(&repo, "refs/heads/feat").await, Some(feat));
+    }
+
+    /// The ref moves between the guards and the delete: git's compare refuses, a pinned
+    /// caller gets where it is now, an unpinned one the moved-ref error, and a ref
+    /// deleted there reads as not found.
+    #[tokio::test]
+    async fn delete_branch_compare_and_delete_survives_a_ref_moved_under_the_hold() {
+        let (_g, repo, feat, head) = delete_fixture("del-moved").await;
+        let state = AppState::default();
+        let mover = || {
+            git_at_phase(
+                DeletePhase::BeforeDelete,
+                &repo,
+                &["update-ref", "refs/heads/feat", &head],
+            )
+        };
+
+        let outcome = DELETE_PHASE_HOOK
+            .scope(mover(), delete(&state, &repo, "feat", Some(&feat)))
+            .await;
+        assert_eq!(
+            outcome.unwrap(),
+            DeleteBranchOutcome::TipMoved {
+                expected: feat.clone(),
+                actual: head.clone()
+            }
+        );
+        assert_eq!(
+            full_ref_tip(&repo, "refs/heads/feat").await,
+            Some(head.clone())
+        );
+        assert!(!branch_section(&repo, "feat").await.is_empty());
+
+        run(&repo, &["update-ref", "refs/heads/feat", &feat]).await;
+        let err = DELETE_PHASE_HOOK
+            .scope(mover(), delete(&state, &repo, "feat", None))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, AppError::Git { code: 1, stderr }
+                if stderr == "feat changed since you confirmed — nothing was deleted."),
+            "{err:?}"
+        );
+        assert_eq!(
+            full_ref_tip(&repo, "refs/heads/feat").await,
+            Some(head.clone())
+        );
+
+        let remover = git_at_phase(
+            DeletePhase::BeforeDelete,
+            &repo,
+            &["update-ref", "-d", "refs/heads/feat"],
+        );
+        let err = DELETE_PHASE_HOOK
+            .scope(remover, delete(&state, &repo, "feat", Some(&head)))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, AppError::Git { code: 1, stderr }
+                if stderr == "error: branch 'feat' not found"),
+            "{err:?}"
+        );
+    }
+
+    /// A move written into `packed-refs` under the hold: the mismatch git's own compare
+    /// sees is the packed value, and nothing is deleted.
+    #[tokio::test]
+    async fn delete_branch_compare_and_delete_reads_a_packed_ref_moved_under_the_hold() {
+        let (g, repo, feat, head) = delete_fixture("del-packed-moved").await;
+        run(&repo, &["pack-refs", "--all"]).await;
+        let mover: DeletePhaseHook = {
+            let (repo, head) = (repo.clone(), head.clone());
+            Arc::new(move |phase| {
+                let (repo, head) = (repo.clone(), head.clone());
+                Box::pin(async move {
+                    if phase == DeletePhase::BeforeDelete {
+                        run(&repo, &["update-ref", "refs/heads/feat", &head]).await;
+                        run(&repo, &["pack-refs", "--all"]).await;
+                    }
+                })
+            })
+        };
+
+        let outcome = DELETE_PHASE_HOOK
+            .scope(
+                mover,
+                delete(&AppState::default(), &repo, "feat", Some(&feat)),
+            )
+            .await;
+        assert_eq!(
+            outcome.unwrap(),
+            DeleteBranchOutcome::TipMoved {
+                expected: feat,
+                actual: head.clone()
+            }
+        );
+        let loose = g.path().join("repo/.git/refs/heads/feat");
+        assert!(!loose.exists(), "fixture sanity: the moved ref is packed");
+        assert_eq!(full_ref_tip(&repo, "refs/heads/feat").await, Some(head));
+        assert!(!branch_section(&repo, "feat").await.is_empty());
+    }
+
+    /// One pass of the delete's guards lists the worktrees once for both the holder and
+    /// the operation check, and the git dirs are read once for both passes; the pass after
+    /// `update-ref` still lists the worktrees and reads HEAD afresh. The outcome's two
+    /// facts are read once each, between the first pass and the delete.
+    #[tokio::test]
+    async fn delete_branch_guards_share_their_reads_within_a_pass() {
+        let (_g, repo, _feat, _head) = delete_fixture("del-spawn-log").await;
+        let log = Arc::new(std::sync::Mutex::new(Vec::<Vec<String>>::new()));
+        let sink = Arc::clone(&log);
+        let hook = Arc::new(move |args: &[&str]| {
+            let argv = args.iter().map(|a| a.to_string()).collect();
+            sink.lock().unwrap().push(argv);
+        });
+        let outcome = GIT_SPAWN_LOG
+            .scope(hook, delete(&AppState::default(), &repo, "feat", None))
+            .await;
+        assert!(
+            matches!(outcome, Ok(DeleteBranchOutcome::Deleted { .. })),
+            "{outcome:?}"
+        );
+        let log = log.lock().unwrap().clone();
+        let all = log.iter().map(|argv| argv.join(" ")).collect::<Vec<_>>();
+        let is = |argv: &[String], lead: &[&str]| {
+            argv.len() >= lead.len() && argv.iter().zip(lead).all(|(a, b)| a == b)
+        };
+        let lists: Vec<usize> = (0..log.len())
+            .filter(|&i| is(&log[i], &["worktree", "list", "--porcelain"]))
+            .collect();
+        let delete_at = log
+            .iter()
+            .position(|argv| is(argv, &["update-ref", "--no-deref", "-d"]))
+            .expect("the delete ran");
+        // Every git-dir read is the folded one; the lock and marker roots' own
+        // `--git-common-dir` reads are not the guards'.
+        let git_dirs: Vec<&Vec<String>> = log
+            .iter()
+            .filter(|argv| {
+                is(argv, &["rev-parse"]) && argv.iter().any(|a| a == "--absolute-git-dir")
+            })
+            .collect();
+        let folded = [
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-common-dir",
+            "--absolute-git-dir",
+        ];
+        let heads = log
+            .iter()
+            .filter(|argv| is(argv, &["symbolic-ref", "-q", "HEAD"]))
+            .count();
+        assert!(
+            git_dirs.len() == 1 && git_dirs[0].as_slice() == folded,
+            "one folded git-dir read for both passes: {all:#?}"
+        );
+        assert_eq!(
+            lists.len(),
+            3,
+            "the pre-hold list, then one per pass: {all:#?}"
+        );
+        assert!(
+            *lists.last().unwrap() > delete_at,
+            "the pass after the delete lists the worktrees again: {all:#?}"
+        );
+        assert_eq!(heads, 2, "one HEAD read per pass: {all:#?}");
+        let facts: Vec<usize> = (0..log.len())
+            .filter(|&i| {
+                is(
+                    &log[i],
+                    &[
+                        "config",
+                        "--type=bool",
+                        "--get",
+                        "branch.feat.gitdesktopLocalOnly",
+                    ],
+                ) || is(
+                    &log[i],
+                    &["for-each-ref", "--format=%(refname)%00%(upstream)"],
+                )
+            })
+            .collect();
+        assert!(
+            facts.len() == 2 && facts.iter().all(|&i| i > lists[1] && i < delete_at),
+            "the mark and upstream reads, once each, after the first pass and before the \
+             delete: {all:#?}"
+        );
+    }
+
+    /// A sibling worktree switching onto the branch between the guards and the delete is
+    /// seen by the reads after it: the branch goes back at its tip with its settings and
+    /// a fresh reflog, and that checkout is on it again rather than unborn.
+    #[tokio::test]
+    async fn delete_branch_puts_back_a_branch_a_sibling_checked_out_before_the_delete() {
+        let (g, repo, feat, _head) = delete_fixture("del-sibling-late").await;
+        let wt = g.path().join("sibling-wt").to_string_lossy().into_owned();
+        run(&repo, &["worktree", "add", "-q", "--detach", &wt, "HEAD"]).await;
+        let hook = git_at_phase(DeletePhase::BeforeDelete, &wt, &["switch", "-q", "feat"]);
+
+        let outcome = DELETE_PHASE_HOOK
+            .scope(hook, delete(&AppState::default(), &repo, "feat", None))
+            .await;
+        assert_eq!(
+            full_ref_tip(&wt, "HEAD").await,
+            Some(feat.clone()),
+            "not unborn"
+        );
+        let err = outcome.unwrap_err();
+        assert!(
+            matches!(&err, AppError::Command(m)
+                if m.starts_with("feat is checked out in the worktree at")
+                    && m.contains("sibling-wt")
+                    && m.ends_with("before deleting feat.")),
+            "{err:?}"
+        );
+        assert_eq!(full_ref_tip(&repo, "refs/heads/feat").await, Some(feat));
+        assert!(!branch_section(&repo, "feat").await.is_empty());
+        assert_eq!(
+            run(
+                &repo,
+                &["reflog", "show", "--format=%gs", "refs/heads/feat"]
+            )
+            .await
+            .trim(),
+            "restored: in use during delete"
+        );
+    }
+
+    /// A sibling worktree on another branch, at another commit, that commits between the
+    /// guards and the delete was never reading the deleted ref, so the delete lands.
+    #[tokio::test]
+    async fn delete_branch_lands_past_a_commit_in_an_unrelated_sibling() {
+        let (g, repo, feat, head) = delete_fixture("del-sibling-commit").await;
+        assert_ne!(feat, head, "fixture sanity");
+        let wt = g.path().join("busy-wt").to_string_lossy().into_owned();
+        run(&repo, &["worktree", "add", "-q", "-b", "busy", &wt, "HEAD"]).await;
+        let hook = git_at_phase(
+            DeletePhase::BeforeDelete,
+            &wt,
+            &["commit", "--allow-empty", "-qm", "sibling work"],
+        );
+
+        let outcome = DELETE_PHASE_HOOK
+            .scope(hook, delete(&AppState::default(), &repo, "feat", None))
+            .await;
+        assert!(
+            matches!(&outcome, Ok(DeleteBranchOutcome::Deleted { tip, .. }) if *tip == feat),
+            "{outcome:?}"
+        );
+        assert_eq!(exact_branch_tip(&repo, "feat").await.unwrap(), None);
+        assert_ne!(
+            full_ref_tip(&wt, "HEAD").await,
+            Some(head),
+            "the sibling committed"
+        );
+    }
+
+    /// A switch in the repository itself (a terminal's, which the app's hold does not
+    /// exclude) between the guards and the delete puts the branch back.
+    #[tokio::test]
+    async fn delete_branch_puts_back_a_branch_checked_out_here_before_the_delete() {
+        let (_g, repo, feat, _head) = delete_fixture("del-here-late").await;
+        let hook = git_at_phase(DeletePhase::BeforeDelete, &repo, &["switch", "-q", "feat"]);
+
+        let err = DELETE_PHASE_HOOK
+            .scope(hook, delete(&AppState::default(), &repo, "feat", None))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, AppError::Command(m)
+                if m.starts_with("feat is checked out here")
+                    && m.ends_with("before deleting feat.")),
+            "{err:?}"
+        );
+        assert_eq!(
+            full_ref_tip(&repo, "refs/heads/feat").await,
+            Some(feat.clone())
+        );
+        assert_eq!(full_ref_tip(&repo, "HEAD").await, Some(feat));
+    }
+
+    /// The sibling's unborn checkout commits before the restore, re-creating the name at a
+    /// new root commit: the restore never overwrites it, the delete stands, and the
+    /// settings stay for the live branch.
+    #[tokio::test]
+    async fn delete_branch_stands_when_the_name_is_taken_again_before_the_restore() {
+        let (g, repo, feat, _head) = delete_fixture("del-retaken").await;
+        let wt = g.path().join("sibling-wt").to_string_lossy().into_owned();
+        run(&repo, &["worktree", "add", "-q", "--detach", &wt, "HEAD"]).await;
+        let hook: DeletePhaseHook = {
+            let wt = wt.clone();
+            Arc::new(move |phase| {
+                let wt = wt.clone();
+                Box::pin(async move {
+                    match phase {
+                        DeletePhase::BeforeDelete => {
+                            run(&wt, &["switch", "-q", "feat"]).await;
+                        }
+                        // The unborn checkout still has feat's tree staged.
+                        DeletePhase::AfterDelete => {
+                            run(&wt, &["commit", "-qm", "retaken"]).await;
+                        }
+                        DeletePhase::BeforeGuards => {}
+                    }
+                })
+            })
+        };
+
+        let outcome = DELETE_PHASE_HOOK
+            .scope(hook, delete(&AppState::default(), &repo, "feat", None))
+            .await;
+        assert_eq!(
+            outcome.unwrap(),
+            DeleteBranchOutcome::Deleted {
+                tip: feat.clone(),
+                kept_local: true,
+                upstream: None,
+            }
+        );
+        let now = full_ref_tip(&repo, "refs/heads/feat")
+            .await
+            .expect("the sibling's commit re-created feat");
+        assert_ne!(now, feat);
+        let subject = run(&repo, &["log", "-1", "--format=%s", "refs/heads/feat"]).await;
+        assert_eq!(subject.trim(), "retaken");
+        assert_eq!(full_ref_tip(&wt, "HEAD").await, Some(now));
+        assert!(!branch_section(&repo, "feat").await.is_empty());
+    }
+
+    /// The put-back fails on a stale ref lock (files backend): the delete stands and the
+    /// `branch.feat` section is kept whole, mark and upstream included.
+    #[tokio::test]
+    async fn delete_branch_keeps_the_settings_when_the_put_back_fails() {
+        let (g, repo, feat, _head) = delete_fixture("del-putback-fails").await;
+        run(
+            &repo,
+            &["remote", "add", "origin", "https://example.invalid/r.git"],
+        )
+        .await;
+        let section = branch_section(&repo, "feat").await;
+        let wt = g.path().join("sibling-wt").to_string_lossy().into_owned();
+        run(&repo, &["worktree", "add", "-q", "--detach", &wt, "HEAD"]).await;
+        let lock = g.path().join("repo/.git/refs/heads/feat.lock");
+        let hook: DeletePhaseHook = {
+            let (wt, lock) = (wt.clone(), lock.clone());
+            Arc::new(move |phase| {
+                let (wt, lock) = (wt.clone(), lock.clone());
+                Box::pin(async move {
+                    match phase {
+                        DeletePhase::BeforeDelete => {
+                            run(&wt, &["switch", "-q", "feat"]).await;
+                        }
+                        DeletePhase::AfterDelete => std::fs::write(&lock, b"").unwrap(),
+                        DeletePhase::BeforeGuards => {}
+                    }
+                })
+            })
+        };
+
+        let outcome = DELETE_PHASE_HOOK
+            .scope(hook, delete(&AppState::default(), &repo, "feat", None))
+            .await;
+        std::fs::remove_file(&lock).unwrap();
+        assert_eq!(
+            outcome.unwrap(),
+            DeleteBranchOutcome::Deleted {
+                tip: feat,
+                kept_local: true,
+                upstream: Some("origin/feat".into()),
+            }
+        );
+        assert_eq!(full_ref_tip(&repo, "refs/heads/feat").await, None);
+        assert_eq!(
+            run(&wt, &["symbolic-ref", "HEAD"]).await.trim(),
+            "refs/heads/feat"
+        );
+        assert_eq!(branch_section(&repo, "feat").await, section);
+    }
+
+    #[test]
+    fn upstream_display_strips_exactly_the_remote_or_local_prefix() {
+        assert_eq!(
+            upstream_display("refs/remotes/origin/x"),
+            Some("origin/x".to_string())
+        );
+        assert_eq!(
+            upstream_display("refs/heads/main"),
+            Some("main".to_string())
+        );
+        for other in [
+            "",
+            "refs/remotes/",
+            "refs/heads/",
+            "refs/tags/x",
+            "refs/pull/1/head",
+        ] {
+            assert_eq!(upstream_display(other), None, "{other:?}");
+        }
+    }
+
+    /// The Keep local mark the delete removed: set, unset, and a value git can't read as
+    /// a bool, which answers `true` without failing the delete.
+    #[tokio::test]
+    async fn delete_branch_reports_the_keep_local_mark_it_removed() {
+        let (_g, repo, feat, _head) = delete_fixture("del-facts-mark").await;
+        run(&repo, &["branch", "plain", "feat"]).await;
+        run(&repo, &["branch", "junk", "feat"]).await;
+        run(
+            &repo,
+            &["config", "branch.junk.gitdesktopLocalOnly", "maybe"],
+        )
+        .await;
+        let state = AppState::default();
+        for (name, kept_local) in [("feat", true), ("plain", false), ("junk", true)] {
+            assert_eq!(
+                delete(&state, &repo, name, None).await.unwrap(),
+                DeleteBranchOutcome::Deleted {
+                    tip: feat.clone(),
+                    kept_local,
+                    upstream: None,
+                },
+                "{name}"
+            );
+            assert!(!branch_exists(&repo, name).await, "{name}");
+        }
+    }
+
+    /// The upstream the delete removed, in display form: a remote one with no tracking
+    /// ref, the same beside a tag named like its short form, a local one, and none.
+    #[tokio::test]
+    async fn delete_branch_reports_the_upstream_it_removed() {
+        let (_g, repo, feat, _head) = delete_fixture("del-facts-upstream").await;
+        run(
+            &repo,
+            &["remote", "add", "origin", "https://example.invalid/r.git"],
+        )
+        .await;
+        let main_ref = run(&repo, &["symbolic-ref", "HEAD"])
+            .await
+            .trim()
+            .to_string();
+        let main = main_ref.strip_prefix("refs/heads/").unwrap().to_string();
+        for name in ["tracked", "tagged", "local", "untracked", "topic/x"] {
+            run(&repo, &["branch", name, "feat"]).await;
+        }
+        for (name, remote, merge) in [
+            ("tracked", "origin", "refs/heads/tracked"),
+            ("tagged", "origin", "refs/heads/tagged"),
+            ("local", ".", main_ref.as_str()),
+            ("topic/x", "origin", "refs/heads/topic/x"),
+        ] {
+            run(&repo, &["config", &format!("branch.{name}.remote"), remote]).await;
+            run(&repo, &["config", &format!("branch.{name}.merge"), merge]).await;
+        }
+        run(&repo, &["tag", "origin/tagged", "feat"]).await;
+
+        // The pattern lists `topic/x` for `topic`; only the exact line answers.
+        assert_eq!(
+            deleted_branch_upstream(&repo, "refs/heads/topic").await,
+            None
+        );
+        assert_eq!(
+            deleted_branch_upstream(&repo, "refs/heads/topic/x").await,
+            Some("origin/topic/x".to_string())
+        );
+        let state = AppState::default();
+        for (name, upstream) in [
+            ("tracked", Some("origin/tracked".to_string())),
+            ("tagged", Some("origin/tagged".to_string())),
+            ("local", Some(main.clone())),
+            ("untracked", None),
+        ] {
+            assert_eq!(
+                delete(&state, &repo, name, None).await.unwrap(),
+                DeleteBranchOutcome::Deleted {
+                    tip: feat.clone(),
+                    kept_local: false,
+                    upstream,
+                },
+                "{name}"
+            );
+        }
+    }
+
+    /// A mark and an upstream written after the caller's last look, between the guards
+    /// and the delete, are the ones the outcome carries.
+    #[tokio::test]
+    async fn delete_branch_reports_facts_written_just_before_the_delete() {
+        let (_g, repo, feat, _head) = delete_fixture("del-facts-late").await;
+        run(
+            &repo,
+            &["remote", "add", "origin", "https://example.invalid/r.git"],
+        )
+        .await;
+        run(&repo, &["branch", "late", "feat"]).await;
+        let hook: DeletePhaseHook = {
+            let repo = repo.clone();
+            Arc::new(move |phase| {
+                let repo = repo.clone();
+                Box::pin(async move {
+                    if phase == DeletePhase::BeforeDelete {
+                        for (key, value) in [
+                            ("gitdesktopLocalOnly", "true"),
+                            ("remote", "origin"),
+                            ("merge", "refs/heads/late"),
+                        ] {
+                            run(&repo, &["config", &format!("branch.late.{key}"), value]).await;
+                        }
+                    }
+                })
+            })
+        };
+
+        let outcome = DELETE_PHASE_HOOK
+            .scope(hook, delete(&AppState::default(), &repo, "late", None))
+            .await;
+        assert_eq!(
+            outcome.unwrap(),
+            DeleteBranchOutcome::Deleted {
+                tip: feat,
+                kept_local: true,
+                upstream: Some("origin/late".into()),
+            }
+        );
+    }
+
+    /// A bisect started on the branch between the guards and the delete, with no checkout
+    /// holding it, is seen by the operation read after the delete: the branch goes back.
+    #[tokio::test]
+    async fn delete_branch_puts_back_a_branch_an_operation_claimed_before_the_delete() {
+        let (g, repo, feat, _head) = delete_fixture("del-op-late").await;
+        let marker = g.path().join("repo/.git/BISECT_START");
+        let hook: DeletePhaseHook = Arc::new(move |phase| {
+            let marker = marker.clone();
+            Box::pin(async move {
+                if phase == DeletePhase::BeforeDelete {
+                    std::fs::write(&marker, "feat\n").unwrap();
+                }
+            })
+        });
+
+        let err = DELETE_PHASE_HOOK
+            .scope(hook, delete(&AppState::default(), &repo, "feat", None))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, AppError::Command(m)
+                if m.starts_with("feat is being bisected here")
+                    && m.ends_with("end that bisect (git bisect reset) before deleting feat.")),
+            "{err:?}"
+        );
+        assert_eq!(full_ref_tip(&repo, "refs/heads/feat").await, Some(feat));
+    }
+
+    /// A slash-named branch goes like a plain one: ref, reflog and settings, plus the
+    /// parent directories the files backend leaves empty.
+    #[tokio::test]
+    async fn delete_branch_of_a_slash_named_branch_drops_ref_reflog_and_empty_parents() {
+        let (g, repo, feat, _head) = delete_fixture("del-slash").await;
+        run(&repo, &["branch", "topic/x", "feat"]).await;
+        run(
+            &repo,
+            &["config", "branch.topic/x.gitdesktopLocalOnly", "true"],
+        )
+        .await;
+        let git_dir = g.path().join("repo/.git");
+        assert!(
+            git_dir.join("refs/heads/topic/x").is_file()
+                && reflog_exists(&repo, "refs/heads/topic/x").await,
+            "fixture sanity"
+        );
+
+        let outcome = delete(&AppState::default(), &repo, "topic/x", None).await;
+        assert_eq!(
+            outcome.unwrap(),
+            DeleteBranchOutcome::Deleted {
+                tip: feat,
+                kept_local: true,
+                upstream: None,
+            }
+        );
+        assert_eq!(full_ref_tip(&repo, "refs/heads/topic/x").await, None);
+        assert!(!reflog_exists(&repo, "refs/heads/topic/x").await);
+        assert_eq!(branch_section(&repo, "topic/x").await, "");
+        assert!(!git_dir.join("refs/heads/topic").exists(), "empty ref dir");
+        assert!(
+            !git_dir.join("logs/refs/heads/topic").exists(),
+            "empty log dir"
+        );
+    }
+
+    /// A checkout made while the delete waits on the config-write mutex is still seen:
+    /// the guards run once the mutex is held, so the delete refuses and the ref stays.
+    #[tokio::test]
+    async fn delete_branch_refuses_a_checkout_made_while_it_waits_on_the_config_mutex() {
+        let (g, repo, feat, _head) = delete_fixture("del-mutex-wait").await;
+        let wt = g.path().join("wt").to_string_lossy().into_owned();
+        let (held_tx, held_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let holder = tokio::spawn({
+            let repo = repo.clone();
+            async move {
+                crate::git::runner::with_config_write_lock(&repo, |_held| async move {
+                    let _ = held_tx.send(());
+                    let _ = release_rx.await;
+                })
+                .await
+            }
+        });
+        held_rx.await.expect("the test holds the mutex");
+
+        let (waiting_tx, waiting_rx) = tokio::sync::oneshot::channel::<()>();
+        let waiting_tx = std::sync::Mutex::new(Some(waiting_tx));
+        let events: Arc<dyn Fn(&'static str) + Send + Sync> = Arc::new(move |event| {
+            if event == "waiting" {
+                if let Some(tx) = waiting_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+            }
+        });
+        let deleter = tokio::spawn({
+            let repo = repo.clone();
+            CONFIG_WRITE_LOCK_EVENTS.scope(events, async move {
+                delete(&AppState::default(), &repo, "feat", None).await
+            })
+        });
+        waiting_rx.await.expect("the delete reached the mutex");
+        run(&repo, &["worktree", "add", "-q", &wt, "feat"]).await;
+        release_tx.send(()).unwrap();
+        holder.await.unwrap();
+
+        let err = tokio::time::timeout(Duration::from_secs(60), deleter)
+            .await
+            .expect("the delete finishes once released")
+            .unwrap()
+            .unwrap_err();
+        assert!(
+            matches!(&err, AppError::Command(m)
+                if m.starts_with("feat is checked out in the worktree at")
+                    && m.ends_with("before deleting feat.")),
+            "{err:?}"
+        );
+        assert_eq!(full_ref_tip(&repo, "refs/heads/feat").await, Some(feat));
+    }
+
+    /// Holds `repo`'s config-write mutex from another task until the sender fires.
+    pub(crate) async fn hold_config_mutex(
+        repo: &str,
+    ) -> (
+        tokio::task::JoinHandle<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (held_tx, held_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let repo = repo.to_string();
+        let holder = tokio::spawn(async move {
+            crate::git::runner::with_config_write_lock(&repo, |_held| async move {
+                let _ = held_tx.send(());
+                let _ = release_rx.await;
+            })
+            .await
+        });
+        held_rx.await.expect("the test holds the mutex");
+        (holder, release_tx)
+    }
+
+    /// A [`CONFIG_WRITE_LOCK_EVENTS`] hook that fires the receiver at the first
+    /// "waiting"; dropped unfired, the receiver errs instead of hanging.
+    pub(crate) fn on_first_waiting() -> (
+        Arc<dyn Fn(&'static str) + Send + Sync>,
+        tokio::sync::oneshot::Receiver<()>,
+    ) {
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let tx = std::sync::Mutex::new(Some(tx));
+        let hook = move |event| {
+            if event == "waiting" {
+                if let Some(tx) = tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+            }
+        };
+        (Arc::new(hook), rx)
+    }
+
+    /// The branch `repo`'s HEAD names, `None` when detached.
+    async fn symbolic_head(repo: &str) -> Option<String> {
+        let out = run_git_raw(
+            Some(repo),
+            &["symbolic-ref", "-q", "HEAD"],
+            TEST_GIT_HANG_GUARD,
+        )
+        .await
+        .unwrap();
+        (out.code == 0).then(|| out.stdout_lossy().trim().to_string())
+    }
+
+    /// A plain switch in a linked worktree queues on the config-write mutex (held here
+    /// through the main checkout, which shares it) with HEAD unmoved, then lands.
+    #[tokio::test]
+    async fn checkout_waits_on_the_config_mutex_before_moving_head() {
+        let (g, repo, _feat, _head) = delete_fixture("switch-mutex").await;
+        let wt = g.path().join("wt").to_string_lossy().into_owned();
+        run(&repo, &["worktree", "add", "-q", "--detach", &wt]).await;
+        let (holder, release) = hold_config_mutex(&repo).await;
+
+        let (events, waiting) = on_first_waiting();
+        let switch = tokio::spawn({
+            let wt = wt.clone();
+            CONFIG_WRITE_LOCK_EVENTS.scope(events, async move {
+                super::git_checkout_branch_core(&AppState::default(), wt, "feat".into()).await
+            })
+        });
+        waiting.await.expect("the switch reached the mutex");
+        assert_eq!(
+            symbolic_head(&wt).await,
+            None,
+            "HEAD moved before the mutex"
+        );
+        release.send(()).unwrap();
+        holder.await.unwrap();
+
+        tokio::time::timeout(TEST_GIT_HANG_GUARD, switch)
+            .await
+            .expect("the switch finishes once released")
+            .unwrap()
+            .unwrap();
+        assert_eq!(symbolic_head(&wt).await.as_deref(), Some("refs/heads/feat"));
+    }
+
+    /// A switch onto the branch a delete is parked on (inside the mutex) waits for the
+    /// delete, then fails on the missing name, leaving its checkout where it was.
+    #[tokio::test]
+    async fn checkout_queued_behind_a_parked_delete_finds_the_branch_gone() {
+        let (g, repo, feat, _head) = delete_fixture("switch-behind-delete").await;
+        let wt = g.path().join("wt").to_string_lossy().into_owned();
+        run(&repo, &["worktree", "add", "-q", "--detach", &wt]).await;
+        let wt_head = full_ref_tip(&wt, "HEAD").await;
+        let state = Arc::new(AppState::default());
+
+        let (parked_tx, parked_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let slots = Arc::new(std::sync::Mutex::new((Some(parked_tx), Some(release_rx))));
+        let hook: DeletePhaseHook = Arc::new(move |phase| {
+            let slots = Arc::clone(&slots);
+            Box::pin(async move {
+                if phase != DeletePhase::BeforeDelete {
+                    return;
+                }
+                let (parked, release) = {
+                    let mut slots = slots.lock().unwrap();
+                    (slots.0.take(), slots.1.take())
+                };
+                if let (Some(parked), Some(release)) = (parked, release) {
+                    let _ = parked.send(());
+                    let _ = release.await;
+                }
+            })
+        });
+        let deleter = tokio::spawn({
+            let (state, repo) = (Arc::clone(&state), repo.clone());
+            DELETE_PHASE_HOOK.scope(
+                hook,
+                async move { delete(&state, &repo, "feat", None).await },
+            )
+        });
+        parked_rx.await.expect("the delete parked inside the mutex");
+
+        let (events, waiting) = on_first_waiting();
+        let switch = tokio::spawn({
+            let (state, wt) = (Arc::clone(&state), wt.clone());
+            CONFIG_WRITE_LOCK_EVENTS.scope(events, async move {
+                super::git_checkout_branch_core(&state, wt, "feat".into()).await
+            })
+        });
+        waiting.await.expect("the switch queued behind the delete");
+        release_tx.send(()).unwrap();
+
+        assert_eq!(
+            deleter.await.unwrap().unwrap(),
+            DeleteBranchOutcome::Deleted {
+                tip: feat,
+                kept_local: true,
+                upstream: None,
+            }
+        );
+        let err = tokio::time::timeout(TEST_GIT_HANG_GUARD, switch)
+            .await
+            .expect("the switch finishes once the delete does")
+            .unwrap()
+            .unwrap_err();
+        assert!(
+            matches!(&err, AppError::Git { stderr, .. } if stderr.contains("invalid reference: feat")),
+            "{err:?}"
+        );
+        assert_eq!(full_ref_tip(&wt, "HEAD").await, wt_head);
+        assert!(wt_head.is_some());
+    }
+
+    /// A switch refused over local changes keeps git's stderr, which the frontend
+    /// matches on. git reports this on stderr alone, so no control can tell stderr
+    /// from the combined text here.
+    #[tokio::test]
+    async fn checkout_refused_over_local_changes_keeps_git_stderr() {
+        let (_g, repo, _feat, _head) = delete_fixture("switch-dirty").await;
+        std::fs::write(std::path::Path::new(&repo).join("a.txt"), "dirty\n").unwrap();
+        let err =
+            super::git_checkout_branch_core(&AppState::default(), repo.clone(), "feat".into())
+                .await
+                .unwrap_err();
+        assert!(
+            matches!(&err, AppError::Git { stderr, .. }
+                if stderr.contains("would be overwritten by checkout")),
+            "{err:?}"
+        );
+    }
+
+    /// The delete takes the worktree-admin domain first: held by a removal, the
+    /// delete answers Busy naming it and deletes nothing.
+    #[tokio::test]
+    async fn delete_branch_answers_busy_while_the_admin_domain_is_held() {
+        let (_g, repo, feat, _head) = delete_fixture("del-admin-busy").await;
+        let state = AppState::default();
+        let _admin = acquire_repo_lock(
+            &state.worktree_admin_lock(&repo).await,
+            Duration::ZERO,
+            "a worktree removal",
+        )
+        .await
+        .expect("the admin domain is free");
+
+        let err =
+            git_delete_branch_within(&state, repo.clone(), "feat".into(), None, Duration::ZERO)
+                .await
+                .unwrap_err();
+        assert!(
+            matches!(&err, AppError::Busy { holder } if holder == "a worktree removal"),
+            "{err:?}"
+        );
+        assert_eq!(
+            err.to_string(),
+            "A worktree removal is still running — try again when it finishes."
+        );
+        assert_eq!(
+            serde_json::to_string(&err).unwrap(),
+            r#"{"kind":"busy","message":"A worktree removal is still running — try again when it finishes.","holder":"a worktree removal"}"#
+        );
+        assert_eq!(full_ref_tip(&repo, "refs/heads/feat").await, Some(feat));
+    }
+
+    /// Both of the delete's domain holds carry its own label across the guarded
+    /// section, so a waiter behind either reads "A branch delete …", and both are free
+    /// once it returns.
+    #[tokio::test]
+    async fn delete_branch_holds_both_domains_under_its_own_label() {
+        let (_g, repo, feat, _head) = delete_fixture("del-holder-label").await;
+        let state = AppState::default();
+        let admin = state.worktree_admin_lock(&repo).await;
+        let tree = state.working_tree_lock(&repo).await;
+        let checked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let hook: DeletePhaseHook = {
+            let (admin, tree, checked) = (admin.clone(), tree.clone(), Arc::clone(&checked));
+            Arc::new(move |phase| {
+                let (admin, tree, checked) = (admin.clone(), tree.clone(), Arc::clone(&checked));
+                Box::pin(async move {
+                    if phase == DeletePhase::BeforeGuards {
+                        return;
+                    }
+                    for (what, domain) in [("admin", &admin), ("working tree", &tree)] {
+                        assert_eq!(
+                            domain.holder_label(),
+                            Some("a branch delete"),
+                            "{what} at {phase:?}"
+                        );
+                        if phase != DeletePhase::BeforeDelete {
+                            continue;
+                        }
+                        let err =
+                            match acquire_repo_lock(domain, Duration::ZERO, "a worktree operation")
+                                .await
+                            {
+                                Ok(_) => panic!("the {what} domain was free inside the delete"),
+                                Err(err) => err,
+                            };
+                        assert!(
+                            matches!(&err, AppError::Busy { holder } if holder == "a branch delete"),
+                            "{what}: {err:?}"
+                        );
+                        assert_eq!(
+                            err.to_string(),
+                            "A branch delete is still running — try again when it finishes."
+                        );
+                        assert_eq!(
+                            serde_json::to_string(&err).unwrap(),
+                            r#"{"kind":"busy","message":"A branch delete is still running — try again when it finishes.","holder":"a branch delete"}"#
+                        );
+                    }
+                    checked.lock().unwrap().push(phase);
+                })
+            })
+        };
+
+        let outcome = DELETE_PHASE_HOOK
+            .scope(hook, delete(&state, &repo, "feat", None))
+            .await
+            .unwrap();
+        assert_eq!(
+            outcome,
+            DeleteBranchOutcome::Deleted {
+                tip: feat,
+                kept_local: true,
+                upstream: None,
+            }
+        );
+        assert_eq!(
+            *checked.lock().unwrap(),
+            vec![DeletePhase::BeforeDelete, DeletePhase::AfterDelete]
+        );
+        assert_eq!(admin.holder_label(), None);
+        assert_eq!(tree.holder_label(), None);
+    }
+
+    /// ADMIN is the outer lock: a delete queued behind a working-tree holder already
+    /// holds it, so a bounded admin waiter meanwhile reads the delete as the holder.
+    #[tokio::test]
+    async fn delete_branch_takes_the_admin_domain_before_the_working_tree() {
+        let (_g, repo, feat, _head) = delete_fixture("del-admin-first").await;
+        let state = Arc::new(AppState::default());
+        let admin = state.worktree_admin_lock(&repo).await;
+        let tree = state.working_tree_lock(&repo).await;
+        let held = acquire_repo_lock(&tree, Duration::ZERO, "a commit")
+            .await
+            .expect("the working-tree domain is free");
+
+        let delete = tokio::spawn({
+            let (state, repo) = (Arc::clone(&state), repo.clone());
+            async move {
+                git_delete_branch_within(&state, repo, "feat".into(), None, TEST_GIT_HANG_GUARD)
+                    .await
+            }
+        });
+        let deadline = tokio::time::Instant::now() + TEST_GIT_HANG_GUARD;
+        while admin.holder_label() != Some("a branch delete")
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let err = match acquire_repo_lock(&admin, Duration::ZERO, "a worktree operation").await {
+            Ok(_) => panic!("the admin domain was free while the delete waited"),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(&err, AppError::Busy { holder } if holder == "a branch delete"),
+            "{err:?}"
+        );
+        assert_eq!(
+            full_ref_tip(&repo, "refs/heads/feat").await,
+            Some(feat.clone())
+        );
+
+        drop(held);
+        let outcome = delete.await.unwrap().unwrap();
+        assert!(
+            matches!(&outcome, DeleteBranchOutcome::Deleted { tip, .. } if *tip == feat),
+            "{outcome:?}"
+        );
+    }
+
+    #[test]
+    fn delete_branch_outcome_wire_shape() {
+        let (a, b) = ("a".repeat(40), "b".repeat(40));
+        let deleted = serde_json::to_string(&DeleteBranchOutcome::Deleted {
+            tip: a.clone(),
+            kept_local: true,
+            upstream: Some("origin/x".into()),
+        })
+        .unwrap();
+        assert_eq!(
+            deleted,
+            format!(r#"{{"status":"deleted","tip":"{a}","keptLocal":true,"upstream":"origin/x"}}"#)
+        );
+        let untracked = serde_json::to_string(&DeleteBranchOutcome::Deleted {
+            tip: a.clone(),
+            kept_local: false,
+            upstream: None,
+        })
+        .unwrap();
+        assert_eq!(
+            untracked,
+            format!(r#"{{"status":"deleted","tip":"{a}","keptLocal":false,"upstream":null}}"#)
+        );
+        let moved = serde_json::to_string(&DeleteBranchOutcome::TipMoved {
+            expected: a.clone(),
+            actual: b.clone(),
+        })
+        .unwrap();
+        assert_eq!(
+            moved,
+            format!(r#"{{"status":"tipMoved","expected":"{a}","actual":"{b}"}}"#)
+        );
+        for wire in [&deleted, &untracked, &moved] {
+            assert!(
+                !wire.contains("tip_moved")
+                    && !wire.contains("kept_local")
+                    && !wire.contains("Deleted"),
+                "{wire}"
+            );
+        }
     }
 
     /// A rename that loses the config lock still carries the branch's settings to the
@@ -8582,7 +18099,7 @@ mod tests {
         run_git(
             Some(repo),
             &["rev-parse", "--abbrev-ref", &spec],
-            DEFAULT_TIMEOUT,
+            TEST_GIT_HANG_GUARD,
         )
         .await
         .ok()
@@ -8621,7 +18138,7 @@ mod tests {
         let get = |key: &'static str| {
             let key = format!("branch.{branch}.{key}");
             async move {
-                let out = run_git_raw(Some(repo), &["config", "--get", &key], DEFAULT_TIMEOUT)
+                let out = run_git_raw(Some(repo), &["config", "--get", &key], TEST_GIT_HANG_GUARD)
                     .await
                     .unwrap();
                 (out.code == 0).then(|| out.stdout_lossy().trim().to_string())
@@ -8683,7 +18200,7 @@ mod tests {
             let _ = run_git_raw(
                 Some(&repo_s),
                 &["config", "--unset-all", "branch.autoSetupMerge"],
-                DEFAULT_TIMEOUT,
+                TEST_GIT_HANG_GUARD,
             )
             .await;
             if let Some(mode) = mode {
@@ -8901,7 +18418,7 @@ mod tests {
                     run_git_raw(
                         Some(&f.repo),
                         &["merge", "--no-edit", "--no-overwrite-ignore", "incoming"],
-                        DEFAULT_TIMEOUT,
+                        TEST_GIT_HANG_GUARD,
                     )
                     .await
                     .unwrap(),
@@ -8944,7 +18461,7 @@ mod tests {
         let expected = run_git_raw(
             Some(&f.repo),
             &["merge", "--no-edit", "--no-overwrite-ignore", "incoming"],
-            DEFAULT_TIMEOUT,
+            TEST_GIT_HANG_GUARD,
         )
         .await
         .unwrap();
@@ -8988,7 +18505,7 @@ mod tests {
                 unknown,
                 "--format=%(refname)",
             ],
-            DEFAULT_TIMEOUT,
+            TEST_GIT_HANG_GUARD,
         )
         .await
         .unwrap();
@@ -9013,21 +18530,340 @@ mod tests {
         assert!(!super::commit_on_remote(repo.clone(), local).await.unwrap());
     }
 
+    /// `--contains` skips a remote-tracking ref whose tip object is missing and still
+    /// exits 0, so the empty answer must not read as "not on a remote".
+    #[tokio::test]
+    async fn commit_on_remote_errs_when_a_remote_tip_is_missing() {
+        let (_base, base) = temp_base("on-remote-missing-tip");
+        let repo = base.to_string_lossy().into_owned();
+        init_repo(&repo, "r.txt").await;
+        let local = run(&repo, &["rev-parse", "HEAD"]).await.trim().to_string();
+        // update-ref refuses a missing object, so the loose ref is written directly.
+        let refs = base
+            .join(".git")
+            .join("refs")
+            .join("remotes")
+            .join("origin");
+        std::fs::create_dir_all(&refs).unwrap();
+        std::fs::write(
+            refs.join("main"),
+            "0123456789abcdef0123456789abcdef01234567\n",
+        )
+        .unwrap();
+        let result = super::commit_on_remote(repo.clone(), local).await;
+        assert!(matches!(result, Err(AppError::Command(_))), "{result:?}");
+    }
+
+    /// A stale `origin/HEAD` symref to a deleted branch is common and names no tip, so
+    /// it leaves an empty answer standing.
+    #[tokio::test]
+    async fn commit_on_remote_reads_past_a_dangling_remote_head_symref() {
+        let (_base, base) = temp_base("on-remote-dangling-head");
+        let repo = base.to_string_lossy().into_owned();
+        init_repo(&repo, "r.txt").await;
+        run(&repo, &["update-ref", "refs/remotes/origin/main", "HEAD"]).await;
+        run(&repo, &["commit", "-q", "--allow-empty", "-m", "local"]).await;
+        let local = run(&repo, &["rev-parse", "HEAD"]).await.trim().to_string();
+        let refs = base
+            .join(".git")
+            .join("refs")
+            .join("remotes")
+            .join("origin");
+        std::fs::write(refs.join("HEAD"), "ref: refs/remotes/origin/gone\n").unwrap();
+        assert!(!super::commit_on_remote(repo.clone(), local).await.unwrap());
+    }
+
+    /// Expected `git_unpushed_count` answer: (count, basis, default branch), with the
+    /// head oid read here (`None` where HEAD doesn't verify: unborn).
+    async fn assert_unpushed(repo: &str, count: u32, basis: UnpushedBasis, default: Option<&str>) {
+        let head = run_git_raw(
+            Some(repo),
+            &["rev-parse", "--verify", "--quiet", "HEAD"],
+            TEST_GIT_HANG_GUARD,
+        )
+        .await
+        .unwrap();
+        let head_oid = (head.code == 0).then(|| head.stdout_lossy().trim().to_string());
+        let got = super::git_unpushed_count(repo.to_string()).await.unwrap();
+        assert_eq!(
+            got,
+            UnpushedCount {
+                count,
+                basis,
+                default_branch: default.map(str::to_string),
+                head_oid,
+            }
+        );
+    }
+
+    async fn commit_empty(repo: &str, message: &str) {
+        run(repo, &["commit", "-q", "--allow-empty", "-m", message]).await;
+    }
+
+    /// A seed commit plus one more, on a branch named `master`.
+    async fn init_master_repo(repo: &str) {
+        init_repo(repo, "r.txt").await;
+        run(repo, &["branch", "-m", "master"]).await;
+        commit_empty(repo, "two").await;
+    }
+
     #[tokio::test]
     async fn unpushed_count_reads_zero_on_an_unborn_head() {
         let (_base, base) = temp_base("unpushed-unborn");
         let repo = base.to_string_lossy().into_owned();
         run(&repo, &["init", "-q"]).await;
-        assert_eq!(super::git_unpushed_count(repo).await.unwrap(), 0);
+        // No main/master ref exists before the first commit.
+        assert_unpushed(&repo, 0, UnpushedBasis::Unresolved, None).await;
+        let got = super::git_unpushed_count(repo).await.unwrap();
+        assert_eq!(got.head_oid, None);
+    }
+
+    /// The count carries the commit it was counted from: the detached commit on a
+    /// detached HEAD, the branch tip otherwise, on the remotes basis too.
+    #[tokio::test]
+    async fn unpushed_count_returns_the_head_oid_it_counted_from() {
+        let (_base, base) = temp_base("unpushed-head-oid");
+        let repo = base.to_string_lossy().into_owned();
+        init_master_repo(&repo).await;
+        let tip = run(&repo, &["rev-parse", "HEAD"]).await.trim().to_string();
+        run(&repo, &["checkout", "-q", "--detach", "HEAD~1"]).await;
+        let detached = run(&repo, &["rev-parse", "HEAD"]).await.trim().to_string();
+        assert_ne!(detached, tip, "fixture: the detached commit is not the tip");
+        let got = super::git_unpushed_count(repo.clone()).await.unwrap();
+        assert_eq!(got.head_oid.as_deref(), Some(detached.as_str()));
+        assert_eq!(got.basis, UnpushedBasis::DefaultBranch);
+        assert_eq!(got.count, 0);
+
+        run(&repo, &["switch", "-q", "master"]).await;
+        run(&repo, &["update-ref", "refs/remotes/origin/main", "HEAD~1"]).await;
+        let got = super::git_unpushed_count(repo).await.unwrap();
+        assert_eq!(got.head_oid.as_deref(), Some(tip.as_str()));
+        assert_eq!((got.basis, got.count), (UnpushedBasis::Remotes, 1));
     }
 
     #[tokio::test]
-    async fn unpushed_count_counts_every_commit_without_a_remote() {
-        let (_base, base) = temp_base("unpushed-no-remote");
+    async fn unpushed_count_excludes_remote_tracking_refs() {
+        let (_base, base) = temp_base("unpushed-remotes");
+        let repo = base.to_string_lossy().into_owned();
+        init_master_repo(&repo).await;
+        run(&repo, &["update-ref", "refs/remotes/origin/main", "HEAD"]).await;
+        commit_empty(&repo, "local").await;
+        assert_unpushed(&repo, 1, UnpushedBasis::Remotes, None).await;
+    }
+
+    /// The probe's `--count=1` must apply after for-each-ref skips the dangling
+    /// symref that sorts ahead of the real remote ref.
+    #[tokio::test]
+    async fn unpushed_count_probe_sees_a_remote_ref_behind_a_dangling_head() {
+        let (_base, base) = temp_base("unpushed-dangling-first");
+        let repo = base.to_string_lossy().into_owned();
+        init_master_repo(&repo).await;
+        run(
+            &repo,
+            &[
+                "symbolic-ref",
+                "refs/remotes/aaa/HEAD",
+                "refs/remotes/aaa/master",
+            ],
+        )
+        .await;
+        run(&repo, &["update-ref", "refs/remotes/origin/main", "HEAD"]).await;
+        commit_empty(&repo, "local").await;
+        assert_unpushed(&repo, 1, UnpushedBasis::Remotes, None).await;
+    }
+
+    #[tokio::test]
+    async fn unpushed_count_stops_at_the_default_branch_fork_point_without_a_remote() {
+        let (_base, base) = temp_base("unpushed-fork-point");
+        let repo = base.to_string_lossy().into_owned();
+        init_master_repo(&repo).await;
+        run(&repo, &["switch", "-q", "-c", "feature"]).await;
+        for message in ["f1", "f2", "f3"] {
+            commit_empty(&repo, message).await;
+        }
+        assert_unpushed(&repo, 3, UnpushedBasis::DefaultBranch, Some("master")).await;
+    }
+
+    #[tokio::test]
+    async fn unpushed_count_reaches_every_commit_on_the_default_branch() {
+        let (_base, base) = temp_base("unpushed-on-default");
+        let repo = base.to_string_lossy().into_owned();
+        init_master_repo(&repo).await;
+        commit_empty(&repo, "three").await;
+        assert_unpushed(&repo, 3, UnpushedBasis::OnDefaultBranch, Some("master")).await;
+    }
+
+    #[tokio::test]
+    async fn unpushed_count_counts_every_commit_without_a_default_branch() {
+        let (_base, base) = temp_base("unpushed-unresolved");
         let repo = base.to_string_lossy().into_owned();
         init_repo(&repo, "r.txt").await;
-        run(&repo, &["commit", "-q", "--allow-empty", "-m", "two"]).await;
-        assert_eq!(super::git_unpushed_count(repo).await.unwrap(), 2);
+        run(&repo, &["branch", "-m", "topic"]).await;
+        commit_empty(&repo, "two").await;
+        assert_unpushed(&repo, 2, UnpushedBasis::Unresolved, None).await;
+    }
+
+    #[tokio::test]
+    async fn unpushed_count_counts_a_whole_orphan_branch() {
+        let (_base, base) = temp_base("unpushed-orphan");
+        let repo = base.to_string_lossy().into_owned();
+        init_master_repo(&repo).await;
+        run(&repo, &["switch", "-q", "--orphan", "lone"]).await;
+        commit_empty(&repo, "o1").await;
+        commit_empty(&repo, "o2").await;
+        assert_unpushed(&repo, 2, UnpushedBasis::DefaultBranch, Some("master")).await;
+    }
+
+    #[tokio::test]
+    async fn unpushed_count_counts_a_detached_head_past_the_default_branch() {
+        let (_base, base) = temp_base("unpushed-detached");
+        let repo = base.to_string_lossy().into_owned();
+        init_master_repo(&repo).await;
+        run(&repo, &["switch", "-q", "-c", "feature"]).await;
+        commit_empty(&repo, "f1").await;
+        let sha = run(&repo, &["rev-parse", "HEAD"]).await.trim().to_string();
+        run(&repo, &["checkout", "-q", "--detach", &sha]).await;
+        assert_unpushed(&repo, 1, UnpushedBasis::DefaultBranch, Some("master")).await;
+    }
+
+    /// A dangling `refs/remotes/origin/HEAD` resolves no ref, so the no-remote arms
+    /// answer; its target names a default that verifies locally.
+    #[tokio::test]
+    async fn unpushed_count_treats_a_dangling_remote_head_as_no_remote() {
+        let (_base, base) = temp_base("unpushed-dangling-verified");
+        let repo = base.to_string_lossy().into_owned();
+        init_master_repo(&repo).await;
+        run(
+            &repo,
+            &[
+                "symbolic-ref",
+                "refs/remotes/origin/HEAD",
+                "refs/remotes/origin/master",
+            ],
+        )
+        .await;
+        assert_unpushed(&repo, 2, UnpushedBasis::OnDefaultBranch, Some("master")).await;
+    }
+
+    /// The dangling symref's target has no local branch, so the default doesn't
+    /// verify and every commit counts, even though a local master exists.
+    #[tokio::test]
+    async fn unpushed_count_is_unresolved_when_the_default_does_not_verify() {
+        let (_base, base) = temp_base("unpushed-dangling-unverified");
+        let repo = base.to_string_lossy().into_owned();
+        init_master_repo(&repo).await;
+        run(
+            &repo,
+            &[
+                "symbolic-ref",
+                "refs/remotes/origin/HEAD",
+                "refs/remotes/origin/main",
+            ],
+        )
+        .await;
+        assert_unpushed(&repo, 2, UnpushedBasis::Unresolved, None).await;
+    }
+
+    /// A configured remote nothing was fetched from or pushed to yet.
+    async fn add_unfetched_origin(repo: &str) {
+        run(repo, &["remote", "add", "origin", "../unfetched.git"]).await;
+    }
+
+    /// With a remote configured, the default-branch basis never applies: nothing has
+    /// reached that remote, so every commit counts and keeps its arrow.
+    #[tokio::test]
+    async fn unpushed_count_counts_every_commit_on_the_default_branch_of_an_unfetched_remote() {
+        let (_base, base) = temp_base("unpushed-unfetched-default");
+        let repo = base.to_string_lossy().into_owned();
+        init_master_repo(&repo).await;
+        add_unfetched_origin(&repo).await;
+        commit_empty(&repo, "three").await;
+        assert_unpushed(&repo, 3, UnpushedBasis::Remotes, None).await;
+    }
+
+    #[tokio::test]
+    async fn unpushed_count_counts_every_commit_on_a_feature_branch_of_an_unfetched_remote() {
+        let (_base, base) = temp_base("unpushed-unfetched-feature");
+        let repo = base.to_string_lossy().into_owned();
+        init_master_repo(&repo).await;
+        add_unfetched_origin(&repo).await;
+        run(&repo, &["switch", "-q", "-c", "feature"]).await;
+        commit_empty(&repo, "f1").await;
+        assert_unpushed(&repo, 3, UnpushedBasis::Remotes, None).await;
+    }
+
+    /// A dangling remote HEAD beside a configured remote still leaves the remote's
+    /// basis in charge, even though its target names a local branch.
+    #[tokio::test]
+    async fn unpushed_count_keeps_the_remote_basis_behind_a_dangling_head_of_a_configured_remote() {
+        let (_base, base) = temp_base("unpushed-unfetched-dangling");
+        let repo = base.to_string_lossy().into_owned();
+        init_master_repo(&repo).await;
+        add_unfetched_origin(&repo).await;
+        run(
+            &repo,
+            &[
+                "symbolic-ref",
+                "refs/remotes/origin/HEAD",
+                "refs/remotes/origin/master",
+            ],
+        )
+        .await;
+        assert_unpushed(&repo, 2, UnpushedBasis::Remotes, None).await;
+    }
+
+    #[test]
+    fn unpushed_count_wire_shape() {
+        let cases = [
+            (
+                UnpushedBasis::Remotes,
+                None,
+                Some("abc"),
+                r#"{"count":4,"basis":"remotes","defaultBranch":null,"headOid":"abc"}"#,
+            ),
+            (
+                UnpushedBasis::DefaultBranch,
+                Some("main"),
+                Some("abc"),
+                r#"{"count":4,"basis":"default-branch","defaultBranch":"main","headOid":"abc"}"#,
+            ),
+            (
+                UnpushedBasis::OnDefaultBranch,
+                Some("main"),
+                Some("abc"),
+                r#"{"count":4,"basis":"on-default-branch","defaultBranch":"main","headOid":"abc"}"#,
+            ),
+            (
+                UnpushedBasis::Unresolved,
+                None,
+                Some("abc"),
+                r#"{"count":4,"basis":"unresolved","defaultBranch":null,"headOid":"abc"}"#,
+            ),
+            (
+                UnpushedBasis::Unresolved,
+                None,
+                None,
+                r#"{"count":4,"basis":"unresolved","defaultBranch":null,"headOid":null}"#,
+            ),
+        ];
+        for (basis, default, head, want) in cases {
+            let json = serde_json::to_string(&UnpushedCount {
+                count: 4,
+                basis,
+                default_branch: default.map(str::to_string),
+                head_oid: head.map(str::to_string),
+            })
+            .unwrap();
+            assert_eq!(json, want);
+            for snake in [
+                "default_branch",
+                "on_default_branch",
+                "OnDefaultBranch",
+                "head_oid",
+            ] {
+                assert!(!json.contains(snake), "{json}");
+            }
+        }
     }
 
     #[tokio::test]
@@ -9059,5 +18895,4778 @@ mod tests {
         .await
         .unwrap_err();
         f.assert_unchanged(&err).await;
+    }
+
+    // --- Keep local flag and the remote-default branch-list field. ---
+
+    /// A repo on an explicitly named `main`, with the identity pinned repo-locally.
+    async fn keep_local_repo(tag: &str) -> (tempfile::TempDir, std::path::PathBuf, String) {
+        let (guard, base) = temp_base(tag);
+        let repo = base.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let repo_s = repo.to_string_lossy().into_owned();
+        run(&repo_s, &["init", "-q", "-b", "main"]).await;
+        run(&repo_s, &["config", "user.email", "t@t.local"]).await;
+        run(&repo_s, &["config", "user.name", "T"]).await;
+        std::fs::write(repo.join("a.txt"), "hello\n").unwrap();
+        run(&repo_s, &["add", "-A"]).await;
+        run(&repo_s, &["commit", "-qm", "seed"]).await;
+        (guard, base, repo_s)
+    }
+
+    fn append_config(repo: &str, text: &str) {
+        use std::io::Write;
+        let path = std::path::Path::new(repo).join(".git").join("config");
+        let mut file = std::fs::OpenOptions::new().append(true).open(path).unwrap();
+        file.write_all(text.as_bytes()).unwrap();
+    }
+
+    async fn listed_keep_local(repo: &str, name: &str) -> bool {
+        git_branches(repo.to_string())
+            .await
+            .unwrap()
+            .iter()
+            .find(|b| b.name == name)
+            .unwrap_or_else(|| panic!("{name} listed"))
+            .keep_local
+    }
+
+    #[test]
+    fn keep_local_list_parse_reads_git_bools_and_the_last_entry() {
+        use super::parse_branch_flags;
+        let key = |name: &str| super::keep_local_key(name).to_ascii_lowercase();
+        assert_eq!(
+            super::keep_local_key("rel/1.2"),
+            "branch.rel/1.2.gitdesktopLocalOnly"
+        );
+        let marked = ["true", "yes", "on", "1", "TRUE", "maybe"];
+        let unmarked = ["false", "no", "off", "0", ""];
+        for value in marked {
+            let text = format!("{} {value}\n", key("rel/1.2"));
+            assert!(
+                parse_branch_flags(&text).keep_local.contains("rel/1.2"),
+                "{value:?}"
+            );
+        }
+        for value in unmarked {
+            let text = format!("{} {value}\n", key("rel/1.2"));
+            assert!(parse_branch_flags(&text).keep_local.is_empty(), "{value:?}");
+        }
+        // A valueless key is git's true.
+        assert!(parse_branch_flags(&format!("{}\n", key("x")))
+            .keep_local
+            .contains("x"));
+        // The last entry wins, a junk-first pair included (the named asymmetry: the
+        // guard's `--type=bool --get` fails on the junk entry; the list reads `false`).
+        for (first, last, expect) in [
+            ("true", "false", false),
+            ("false", "true", true),
+            ("maybe", "true", true),
+            ("maybe", "false", false),
+        ] {
+            let text = format!("{k} {first}\n{k} {last}\n", k = key("x"));
+            assert_eq!(
+                parse_branch_flags(&text).keep_local.contains("x"),
+                expect,
+                "{first} then {last}"
+            );
+        }
+        // Archived keeps its literal rule, beside a Keep local entry for another name.
+        let text = format!(
+            "branch.a.gitdesktoparchived true\nbranch.b.gitdesktoparchived yes\n\
+             branch.c.gitdesktoparchived\n{} true\n",
+            key("d")
+        );
+        let flags = parse_branch_flags(&text);
+        assert_eq!(flags.archived, HashSet::from(["a".to_string()]));
+        assert_eq!(flags.keep_local, HashSet::from(["d".to_string()]));
+    }
+
+    /// The guard's read and the list agree on every value git can hold, except the named
+    /// junk-first asymmetry, where the read fails closed.
+    #[tokio::test]
+    async fn keep_local_read_and_list_agree_on_real_config() {
+        let (_guard, base, repo_s) = keep_local_repo("keep-local-read").await;
+        run(&repo_s, &["branch", "x"]).await;
+        let key = super::keep_local_key("x");
+        let reset = |repo_s: String, key: String| async move {
+            run_git_raw(
+                Some(&repo_s),
+                &["config", "--unset-all", &key],
+                TEST_GIT_HANG_GUARD,
+            )
+            .await
+            .unwrap();
+        };
+
+        assert!(
+            !super::branch_keep_local(&repo_s, "x").await.unwrap(),
+            "unset"
+        );
+        assert!(!listed_keep_local(&repo_s, "x").await);
+        for (values, read, listed) in [
+            (&["true"][..], Some(true), true),
+            (&["yes"][..], Some(true), true),
+            (&["false"][..], Some(false), false),
+            (&[""][..], Some(false), false),
+            (&["maybe"][..], None, true),
+            (&["true", "false"][..], Some(false), false),
+            (&["maybe", "true"][..], None, true),
+            (&["maybe", "false"][..], None, false),
+        ] {
+            reset(repo_s.clone(), key.clone()).await;
+            for value in values {
+                run(&repo_s, &["config", "--add", &key, value]).await;
+            }
+            let got = super::branch_keep_local(&repo_s, "x").await;
+            match read {
+                Some(expect) => assert_eq!(got.unwrap(), expect, "{values:?}"),
+                None => {
+                    let err = got.expect_err("junk fails closed");
+                    assert!(
+                        err.to_string().contains("bad boolean config value"),
+                        "{values:?}: {err}"
+                    );
+                }
+            }
+            assert_eq!(listed_keep_local(&repo_s, "x").await, listed, "{values:?}");
+        }
+        // A valueless key reads true on both.
+        reset(repo_s.clone(), key.clone()).await;
+        append_config(&repo_s, "[branch \"x\"]\n\tgitdesktopLocalOnly\n");
+        assert!(super::branch_keep_local(&repo_s, "x").await.unwrap());
+        assert!(listed_keep_local(&repo_s, "x").await);
+
+        // Exact-name match: the subsection is case-sensitive.
+        assert!(!super::branch_keep_local(&repo_s, "X").await.unwrap());
+        // An invalid key (exit 1 WITH stderr) is an error, not unset.
+        super::branch_keep_local(&repo_s, "x\ny")
+            .await
+            .expect_err("an invalid key is not 'unset'");
+        // git exits 1 silently outside a repository; no route can push from one.
+        let plain = base.join("plain");
+        std::fs::create_dir_all(&plain).unwrap();
+        assert!(
+            !super::branch_keep_local(&plain.to_string_lossy(), "x")
+                .await
+                .expect("a non-repository reads as unmarked, not an error"),
+            "a non-repository reads as unmarked"
+        );
+    }
+
+    /// Exit 1 reads "not set" through trace output on stderr, and fails closed only on
+    /// git's own `error:`/`fatal:` line.
+    #[test]
+    fn keep_local_answer_reads_exit_1_through_trace_lines() {
+        let out = |code: i32, stdout: &str, stderr: &str| crate::git::runner::GitOutput {
+            stdout: stdout.as_bytes().to_vec(),
+            stderr: stderr.to_string(),
+            code,
+        };
+        let trace = "11:32:43.281828 exec-cmd.c:266    trace: resolved executable dir: C:/git\n\
+                     11:32:43.283829 git.c:502         trace: built-in: git config --get k\n";
+        let invalid = format!("{trace}error: key does not contain a section: k\n");
+        for (row, given, expect) in [
+            ("true", out(0, "true\n", ""), Some(true)),
+            ("false", out(0, "false\n", ""), Some(false)),
+            ("unset", out(1, "", ""), Some(false)),
+            ("unset under GIT_TRACE", out(1, "", trace), Some(false)),
+            (
+                "invalid key",
+                out(1, "", "error: invalid key (newline): branch.x\ny.k\n"),
+                None,
+            ),
+            ("invalid key under GIT_TRACE", out(1, "", &invalid), None),
+            ("exit 1 with stdout", out(1, "true\n", ""), None),
+            ("fatal", out(128, "", "fatal: bad boolean value\n"), None),
+            ("junk", out(0, "maybe\n", ""), None),
+        ] {
+            match (super::keep_local_answer(&given), expect) {
+                (Ok(got), Some(want)) => assert_eq!(got, want, "{row}"),
+                (Err(AppError::Git { .. }), None) => {}
+                (got, _) => panic!("{row}: {got:?}"),
+            }
+        }
+    }
+
+    /// The branch list's flag read takes only exit 1 as "no flags" (trace lines on
+    /// stderr included); any other failed read fails the list instead of hiding a mark.
+    #[test]
+    fn branch_flags_answer_reads_only_exit_1_as_empty() {
+        let out = |code: i32, stdout: &str, stderr: &str| crate::git::runner::GitOutput {
+            stdout: stdout.as_bytes().to_vec(),
+            stderr: stderr.to_string(),
+            code,
+        };
+        let trace = "11:32:43.283829 git.c:502         trace: built-in: git config --get-regexp\n";
+        let marked = out(0, "branch.x.gitdesktoplocalonly true\n", "");
+        let flags = super::branch_flags_answer(&marked).unwrap();
+        assert_eq!(
+            flags.keep_local,
+            std::collections::HashSet::from(["x".to_string()])
+        );
+        assert!(flags.archived.is_empty());
+        for (row, given) in [
+            ("no match", out(1, "", "")),
+            ("no match under GIT_TRACE", out(1, "", trace)),
+        ] {
+            let flags =
+                super::branch_flags_answer(&given).unwrap_or_else(|e| panic!("{row}: {e:?}"));
+            assert!(
+                flags.keep_local.is_empty() && flags.archived.is_empty(),
+                "{row}"
+            );
+        }
+        for (row, given) in [
+            (
+                "error",
+                out(3, "", "error: could not lock config file .git/config\n"),
+            ),
+            (
+                "fatal",
+                out(128, "", "fatal: bad config line 1 in file .git/config\n"),
+            ),
+            ("invalid regex", out(6, "", "error: invalid pattern\n")),
+        ] {
+            match super::branch_flags_answer(&given) {
+                Err(AppError::Git { code, .. }) => assert_eq!(code, given.code, "{row}"),
+                got => panic!("{row}: {got:?}"),
+            }
+        }
+    }
+
+    /// A real read with GIT_TRACE in the spawn's environment still answers the mark.
+    #[tokio::test]
+    async fn keep_local_read_answers_under_git_trace() {
+        let (_guard, _base, repo_s) = keep_local_repo("keep-local-trace").await;
+        run(&repo_s, &["branch", "x"]).await;
+        for var in ["GIT_TRACE", "GIT_TRACE2", "GIT_TRACE_SETUP"] {
+            let envs = [(var, "1")];
+            let traced = crate::git::runner::run_git_raw_env(
+                Some(&repo_s),
+                &["config", "--get", &super::keep_local_key("x")],
+                &envs,
+                TEST_GIT_HANG_GUARD,
+            )
+            .await
+            .unwrap();
+            assert!(!traced.stderr.trim().is_empty(), "{var} reaches the spawn");
+            let unmarked = super::branch_keep_local_env(&repo_s, "x", &envs).await;
+            assert!(!unmarked.expect("unmarked under trace"), "{var}");
+            super::branch_keep_local_env(&repo_s, "x\ny", &envs)
+                .await
+                .expect_err("an invalid key still fails closed under trace");
+        }
+        super::set_branch_keep_local_core(&repo_s, "x", true)
+            .await
+            .unwrap();
+        let envs = [("GIT_TRACE", "1")];
+        assert!(super::branch_keep_local_env(&repo_s, "x", &envs)
+            .await
+            .expect("marked under trace"));
+    }
+
+    /// Both directions on the current branch, a branch that is the remote default, and a
+    /// dotted name; the read follows each write, and a repeat turn-off stays Ok.
+    #[tokio::test]
+    async fn keep_local_setter_round_trips_and_the_read_follows() {
+        let (_guard, _base, repo_s) = keep_local_repo("keep-local-set").await;
+        run(&repo_s, &["remote", "add", "origin", &repo_s]).await;
+        run(&repo_s, &["update-ref", "refs/remotes/origin/main", "HEAD"]).await;
+        run(
+            &repo_s,
+            &[
+                "symbolic-ref",
+                "refs/remotes/origin/HEAD",
+                "refs/remotes/origin/main",
+            ],
+        )
+        .await;
+        run(&repo_s, &["branch", "rel/1.2"]).await;
+        run(
+            &repo_s,
+            &["branch", "--set-upstream-to", "origin/main", "main"],
+        )
+        .await;
+        let main = git_branches(repo_s.clone()).await.unwrap();
+        let main = main.iter().find(|b| b.name == "main").unwrap();
+        assert!(
+            main.is_current && main.upstream_is_remote_default,
+            "{main:?}"
+        );
+
+        for name in ["main", "rel/1.2"] {
+            super::set_branch_keep_local_core(&repo_s, name, true)
+                .await
+                .expect("turn on");
+            assert!(super::branch_keep_local(&repo_s, name).await.unwrap());
+            assert!(listed_keep_local(&repo_s, name).await);
+            for _ in 0..2 {
+                super::set_branch_keep_local_core(&repo_s, name, false)
+                    .await
+                    .expect("turn off, twice");
+            }
+            assert!(!super::branch_keep_local(&repo_s, name).await.unwrap());
+            assert!(!listed_keep_local(&repo_s, name).await);
+        }
+        // A multi-valued local flag is fully cleared.
+        let key = super::keep_local_key("main");
+        run(&repo_s, &["config", "--add", &key, "true"]).await;
+        run(&repo_s, &["config", "--add", &key, "true"]).await;
+        super::set_branch_keep_local_core(&repo_s, "main", false)
+            .await
+            .expect("clears a multi-valued flag");
+        assert!(!super::branch_keep_local(&repo_s, "main").await.unwrap());
+        // A doubled local flag turns on too (a plain set exits 5 there), leaving one value.
+        run(&repo_s, &["config", "--add", &key, "false"]).await;
+        run(&repo_s, &["config", "--add", &key, "false"]).await;
+        super::set_branch_keep_local_core(&repo_s, "main", true)
+            .await
+            .expect("turns on a multi-valued flag");
+        assert!(super::branch_keep_local(&repo_s, "main").await.unwrap());
+        assert_eq!(
+            run(&repo_s, &["config", "--local", "--get-all", &key]).await,
+            "true\n"
+        );
+        // An invalid name never reaches a config key.
+        let err = super::set_branch_keep_local_core(&repo_s, "a b", true)
+            .await
+            .expect_err("invalid name");
+        assert!(matches!(err, AppError::InvalidArgument(_)), "{err:?}");
+    }
+
+    /// A mark set in an included file survives a local turn-off: the setter says so
+    /// and the read still refuses. Twin: a local mark turns off with Ok.
+    #[tokio::test]
+    async fn keep_local_setter_reports_a_mark_set_in_another_scope() {
+        let (_guard, base, repo_s) = keep_local_repo("keep-local-scope-off").await;
+        run(&repo_s, &["branch", "x"]).await;
+        run(&repo_s, &["branch", "y"]).await;
+        let inc = base.join("inc.gitconfig");
+        std::fs::write(&inc, "[branch \"x\"]\n\tgitdesktopLocalOnly = true\n").unwrap();
+        let inc_s = inc.to_string_lossy().replace('\\', "/");
+        run(&repo_s, &["config", "include.path", &inc_s]).await;
+
+        let err = super::set_branch_keep_local_core(&repo_s, "x", false)
+            .await
+            .expect_err("the included mark still reads marked");
+        assert!(
+            matches!(&err, AppError::Command(m) if m == "Keep local is still on for x: it is \
+                set outside this repository's own Git config (a global, system, worktree or \
+                included config file), so GitDesktop can't turn it off here."),
+            "{err:?}"
+        );
+        assert!(super::branch_keep_local(&repo_s, "x").await.unwrap());
+
+        super::set_branch_keep_local_core(&repo_s, "y", true)
+            .await
+            .unwrap();
+        super::set_branch_keep_local_core(&repo_s, "y", false)
+            .await
+            .expect("a local mark turns off");
+        assert!(!super::branch_keep_local(&repo_s, "y").await.unwrap());
+    }
+
+    /// An included `false` after the branch's own section outranks a local turn-on: the
+    /// setter says so, the write stays, and the read allows. Twin: no include, Ok.
+    #[tokio::test]
+    async fn keep_local_setter_reports_an_off_set_in_another_scope() {
+        let (_guard, base, repo_s) = keep_local_repo("keep-local-scope-on").await;
+        run(&repo_s, &["branch", "x"]).await;
+        run(&repo_s, &["branch", "y"]).await;
+        run(&repo_s, &["config", "branch.x.remote", "origin"]).await;
+        let inc = base.join("inc.gitconfig");
+        std::fs::write(&inc, "[branch \"x\"]\n\tgitdesktopLocalOnly = false\n").unwrap();
+        let inc_s = inc.to_string_lossy().replace('\\', "/");
+        run(&repo_s, &["config", "include.path", &inc_s]).await;
+
+        let err = super::set_branch_keep_local_core(&repo_s, "x", true)
+            .await
+            .expect_err("the included false still reads unmarked");
+        assert!(
+            matches!(&err, AppError::Command(m) if m == "Keep local is still off for x: another \
+                Git config scope sets it off (a worktree or included config file), so \
+                GitDesktop can't turn it on here."),
+            "{err:?}"
+        );
+        assert!(!super::branch_keep_local(&repo_s, "x").await.unwrap());
+        let local = run_git_raw(
+            Some(&repo_s),
+            &["config", "--local", "--get", &super::keep_local_key("x")],
+            TEST_GIT_HANG_GUARD,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            local.stdout_lossy().trim(),
+            "true",
+            "the local write is kept"
+        );
+
+        super::set_branch_keep_local_core(&repo_s, "y", true)
+            .await
+            .expect("no include: the mark takes");
+        assert!(super::branch_keep_local(&repo_s, "y").await.unwrap());
+    }
+
+    /// A config lock held through the retry reads as the try-again copy, both ways.
+    #[tokio::test]
+    async fn keep_local_setter_held_config_lock_reads_try_again() {
+        let (_guard, _base, repo_s) = keep_local_repo("keep-local-lock").await;
+        let lock = std::path::Path::new(&repo_s)
+            .join(".git")
+            .join("config.lock");
+        std::fs::write(&lock, b"").unwrap();
+        for (on, verb) in [(true, "on"), (false, "off")] {
+            let err = super::set_branch_keep_local_core(&repo_s, "main", on)
+                .await
+                .expect_err("a held lock refuses");
+            assert!(
+                matches!(&err, AppError::Command(m) if *m == format!(
+                    "Another Git process was saving this repository's settings, so Keep \
+                     local wasn't turned {verb} for main — try again."
+                )),
+                "{err:?}"
+            );
+        }
+        std::fs::remove_file(&lock).unwrap();
+    }
+
+    /// git moves the whole `branch.<name>` section on rename and drops it on delete.
+    #[tokio::test]
+    async fn keep_local_flag_follows_rename_and_delete() {
+        let (_guard, _base, repo_s) = keep_local_repo("keep-local-rename").await;
+        run(&repo_s, &["branch", "old"]).await;
+        super::set_branch_keep_local_core(&repo_s, "old", true)
+            .await
+            .unwrap();
+        run(&repo_s, &["branch", "-m", "--", "old", "new"]).await;
+        assert_eq!(branch_section(&repo_s, "old").await, "");
+        let moved = branch_section(&repo_s, "new").await;
+        assert!(moved.contains("gitdesktoplocalonly true"), "{moved}");
+        assert!(super::branch_keep_local(&repo_s, "new").await.unwrap());
+        run(&repo_s, &["branch", "-D", "--", "new"]).await;
+        assert_eq!(branch_section(&repo_s, "new").await, "");
+        assert!(!super::branch_keep_local(&repo_s, "new").await.unwrap());
+    }
+
+    #[test]
+    fn keep_local_branch_serializes_camel_case_fields() {
+        let branch = crate::git::types::Branch {
+            name: "x".into(),
+            is_current: false,
+            upstream: None,
+            last_commit_date: String::new(),
+            archived: false,
+            upstream_ahead: 0,
+            upstream_behind: 0,
+            upstream_gone: false,
+            upstream_remote: None,
+            upstream_remote_ref: None,
+            keep_local: true,
+            upstream_is_remote_default: true,
+            renamed_from_upstream: true,
+            named_push_remote: Some("origin".into()),
+            named_push_branch: Some("x".into()),
+            named_push_refused: true,
+        };
+        let value = serde_json::to_value(&branch).unwrap();
+        for (key, expected) in [
+            ("renamedFromUpstream", serde_json::json!(true)),
+            ("namedPushRemote", serde_json::json!("origin")),
+            ("namedPushBranch", serde_json::json!("x")),
+            ("namedPushRefused", serde_json::json!(true)),
+        ] {
+            assert_eq!(value.get(key), Some(&expected), "{key}");
+        }
+        for snake in [
+            "renamed_from_upstream",
+            "named_push_remote",
+            "named_push_branch",
+            "named_push_refused",
+        ] {
+            assert!(value.get(snake).is_none(), "{snake}");
+        }
+        let object = value.as_object().unwrap();
+        assert_eq!(object.get("keepLocal"), Some(&serde_json::json!(true)));
+        assert_eq!(
+            object.get("upstreamIsRemoteDefault"),
+            Some(&serde_json::json!(true))
+        );
+        assert!(!object.contains_key("keep_local"));
+        assert!(!object.contains_key("upstream_is_remote_default"));
+    }
+
+    /// Every remote-default shape, from the one list spawn: default, non-default, a
+    /// slash-named remote, no HEAD symref, a dangling one, gone, local `.`, a non-branch
+    /// upstream, untracked; a remote branch named `feat/HEAD` and the remote HEAD rows
+    /// never become branch rows.
+    #[tokio::test]
+    async fn remote_default_flag_matches_each_probe_row() {
+        let (_guard, _base, repo_s) = keep_local_repo("remote-default").await;
+        for remote in ["origin", "team/fork", "nohead", "dangle"] {
+            run(&repo_s, &["remote", "add", remote, &repo_s]).await;
+        }
+        for tracking in [
+            "refs/remotes/origin/main",
+            "refs/remotes/origin/dev",
+            "refs/remotes/origin/feat/HEAD",
+            "refs/remotes/team/fork/trunk",
+            "refs/remotes/nohead/main",
+        ] {
+            run(&repo_s, &["update-ref", tracking, "HEAD"]).await;
+        }
+        for (head, target) in [
+            ("refs/remotes/origin/HEAD", "refs/remotes/origin/main"),
+            (
+                "refs/remotes/team/fork/HEAD",
+                "refs/remotes/team/fork/trunk",
+            ),
+            ("refs/remotes/dangle/HEAD", "refs/remotes/dangle/gone"),
+        ] {
+            run(&repo_s, &["symbolic-ref", head, target]).await;
+        }
+        let rows = [
+            ("on-default", Some(("origin", "refs/heads/main")), true),
+            ("on-dev", Some(("origin", "refs/heads/dev")), false),
+            ("slash", Some(("team/fork", "refs/heads/trunk")), true),
+            ("gone-b", Some(("origin", "refs/heads/deleted")), false),
+            ("nohead-b", Some(("nohead", "refs/heads/main")), false),
+            ("dangle-b", Some(("dangle", "refs/heads/gone")), false),
+            ("local-up", Some((".", "refs/heads/main")), false),
+            ("pr-b", Some(("origin", "refs/pull/1/head")), false),
+            ("untracked", None, false),
+        ];
+        for (name, upstream, _) in rows {
+            run(&repo_s, &["branch", name]).await;
+            if let Some((remote, merge)) = upstream {
+                run(
+                    &repo_s,
+                    &["config", &format!("branch.{name}.remote"), remote],
+                )
+                .await;
+                run(&repo_s, &["config", &format!("branch.{name}.merge"), merge]).await;
+            }
+        }
+
+        let branches = git_branches(repo_s.clone()).await.unwrap();
+        let mut names: Vec<&str> = branches.iter().map(|b| b.name.as_str()).collect();
+        names.sort_unstable();
+        let mut expected: Vec<&str> = rows.iter().map(|(n, _, _)| *n).collect();
+        expected.push("main");
+        expected.sort_unstable();
+        assert_eq!(names, expected, "only refs/heads rows");
+        for (name, _, default) in rows {
+            let row = branches.iter().find(|b| b.name == name).unwrap();
+            assert_eq!(row.upstream_is_remote_default, default, "{row:?}");
+        }
+        assert!(
+            branches
+                .iter()
+                .find(|b| b.name == "gone-b")
+                .unwrap()
+                .upstream_gone
+        );
+
+        // No remotes at all: nothing is a remote default.
+        let (_guard2, _base2, bare_s) = keep_local_repo("remote-default-none").await;
+        let only = git_branches(bare_s).await.unwrap();
+        assert_eq!(only.len(), 1);
+        assert!(!only[0].upstream_is_remote_default && !only[0].keep_local);
+    }
+
+    /// The new-name refusal for `Feat` beside the stored `feat`.
+    const NEW_NAME_TWIN_REFUSAL: &str = "Feat differs from the existing branch feat only in \
+        letter case, which this disk can't keep apart. Use a different name, or rename feat \
+        first.";
+
+    /// Whether `repo`'s refs alias, read by git alone: a fresh LOOSE `oracle-loose` read as
+    /// `ORACLE-LOOSE` (a packed-only twin under test can't be read that way), asserted equal
+    /// to [`super::refs_can_alias`] before a test branches on it. Call it after any
+    /// `pack-refs` the fixture runs and before any the test runs later.
+    async fn case_twin_alias_oracle(repo: &str) -> bool {
+        run(repo, &["branch", "oracle-loose"]).await;
+        let observed = is_aliased(repo, "ORACLE-LOOSE").await;
+        assert_eq!(
+            super::refs_can_alias(repo).await,
+            observed,
+            "the alias verdict matches git's own reads"
+        );
+        observed
+    }
+
+    /// Every stored branch name, read with raw git.
+    async fn case_twin_listed(repo: &str) -> Vec<String> {
+        run(
+            repo,
+            &["for-each-ref", "--format=%(refname)", "refs/heads/"],
+        )
+        .await
+        .lines()
+        .filter_map(|line| line.strip_prefix("refs/heads/"))
+        .map(str::to_string)
+        .collect()
+    }
+
+    /// HEAD's symbolic ref (or detached sha) and the local config, which a refused mint
+    /// must leave as they were.
+    async fn case_twin_snapshot(repo: &str) -> (Option<String>, Option<String>, String) {
+        let config = run(repo, &["config", "--list", "--local"]).await;
+        (
+            symbolic_head(repo).await,
+            full_ref_tip(repo, "HEAD").await,
+            config,
+        )
+    }
+
+    #[test]
+    fn case_twin_of_skips_the_exact_name_and_the_renamed_branch() {
+        // Stored names, the new name, the branch a rename moves off, the expected twin.
+        type Row<'a> = (&'a [&'a str], &'a str, Option<&'a str>, Option<&'a str>);
+        let rows: [Row; 9] = [
+            (&["feat"], "feat", None, None),
+            (&["main", "feat"], "Feat", None, Some("feat")),
+            (&["feat"], "Feat", Some("feat"), None),
+            (&["feat", "FEAT"], "Feat", Some("feat"), Some("FEAT")),
+            (&["chore/z"], "Chore/z", None, Some("chore/z")),
+            (&["é/z"], "É/z", None, Some("é/z")),
+            (&["aσ"], "AΣ", None, Some("aσ")),
+            (&["feat", "aς"], "fear", None, None),
+            (&["feat", "Feat"], "Feat", None, None),
+        ];
+        for (stored, name, replaces, twin) in rows {
+            let stored: Vec<String> = stored.iter().map(|s| s.to_string()).collect();
+            assert_eq!(
+                super::case_twin_of(&stored, name, replaces),
+                twin,
+                "{stored:?} {name} {replaces:?}"
+            );
+        }
+        let refusal = super::new_name_twin_refusal("Feat", "feat");
+        assert!(
+            matches!(&refusal, AppError::Command(m) if m == NEW_NAME_TWIN_REFUSAL),
+            "{refusal:?}"
+        );
+    }
+
+    /// How a test stores the twin `feat`.
+    #[derive(Clone, Copy, Debug)]
+    enum TwinStorage {
+        PackedOnly,
+        Loose,
+        LooseAndPacked,
+    }
+
+    /// A repository on the files backend holding `feat` stored as `storage`, and the
+    /// alias oracle's verdict.
+    async fn case_twin_fixture(
+        tag: &str,
+        storage: TwinStorage,
+    ) -> (tempfile::TempDir, String, bool) {
+        let (g, base) = temp_base(tag);
+        let base = base.join("repo");
+        std::fs::create_dir_all(&base).unwrap();
+        let repo = base.to_string_lossy().into_owned();
+        init_repo(&repo, "r.txt").await;
+        run(&repo, &["branch", "feat"]).await;
+        match storage {
+            TwinStorage::PackedOnly => {
+                run(&repo, &["pack-refs", "--all"]).await;
+            }
+            TwinStorage::Loose => {}
+            TwinStorage::LooseAndPacked => {
+                run(&repo, &["pack-refs", "--all"]).await;
+                // A moved tip, since git skips writing a loose ref that already has its value.
+                commit_file(&repo, "s.txt", "second\n").await;
+                run(&repo, &["update-ref", "refs/heads/feat", "HEAD"]).await;
+                let loose = base.join(".git").join("refs").join("heads").join("feat");
+                assert!(loose.is_file(), "fixture sanity: feat is loose too");
+            }
+        }
+        let aliases = case_twin_alias_oracle(&repo).await;
+        (g, repo, aliases)
+    }
+
+    /// Creating `Feat` beside `feat` in each `(checkout, no_track)` arm: refused before git
+    /// where refs alias, leaving HEAD, the branches and the config as they were; created
+    /// beside `feat` where they don't.
+    async fn create_beside_case_twin(storage: TwinStorage) {
+        for (checkout, no_track) in [(false, false), (false, true), (true, false), (true, true)] {
+            let (_g, repo, aliases) = case_twin_fixture("create-case-twin", storage).await;
+            let before = case_twin_snapshot(&repo).await;
+            let row = format!("{storage:?} checkout={checkout} no_track={no_track}");
+            let result = git_create_branch_core(
+                &AppState::default(),
+                repo.clone(),
+                "Feat".into(),
+                checkout,
+                None,
+                no_track,
+            )
+            .await;
+            let listed = case_twin_listed(&repo).await;
+            if aliases {
+                assert!(
+                    matches!(&result, Err(AppError::Command(m)) if m == NEW_NAME_TWIN_REFUSAL),
+                    "{row}: {result:?}"
+                );
+                assert!(!listed.iter().any(|b| b == "Feat"), "{row}: {listed:?}");
+                assert!(listed.iter().any(|b| b == "feat"), "{row}: {listed:?}");
+                assert_eq!(case_twin_snapshot(&repo).await, before, "{row}");
+            } else {
+                result.unwrap_or_else(|e| panic!("{row}: {e:?}"));
+                assert!(listed.iter().any(|b| b == "Feat"), "{row}: {listed:?}");
+                assert!(listed.iter().any(|b| b == "feat"), "{row}: {listed:?}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn create_refuses_a_case_twin_of_a_packed_only_branch() {
+        create_beside_case_twin(TwinStorage::PackedOnly).await;
+    }
+
+    #[tokio::test]
+    async fn create_refuses_a_case_twin_of_a_loose_branch() {
+        create_beside_case_twin(TwinStorage::Loose).await;
+    }
+
+    #[tokio::test]
+    async fn create_refuses_a_case_twin_of_a_loose_and_packed_branch() {
+        create_beside_case_twin(TwinStorage::LooseAndPacked).await;
+    }
+
+    /// `@{-1}` names the previous branch, which git expands into the name it mints, so a
+    /// deleted `Feat` would come back beside a packed `feat` under a spelling the twin check
+    /// never compared. Create and rename refuse it as a branch name, on every disk.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn create_and_rename_refuse_a_previous_branch_expression_as_the_new_name() {
+        let _serialized = crate::local_prs::tests::store_dir_lock();
+        let store_dir = tempfile::tempdir().unwrap();
+        let _override = crate::local_prs::tests::StoreDirOverride::set(store_dir.path());
+        for rename in [false, true] {
+            let (_g, base) = temp_base("previous-branch-new-name");
+            let repo = base.to_string_lossy().into_owned();
+            init_repo(&repo, "r.txt").await;
+            let home = run(&repo, &["branch", "--show-current"])
+                .await
+                .trim()
+                .to_string();
+            run(&repo, &["switch", "-c", "Feat"]).await;
+            run(&repo, &["switch", &home]).await;
+            run(&repo, &["branch", "-D", "Feat"]).await;
+            run(&repo, &["branch", "feat"]).await;
+            run(&repo, &["pack-refs", "--all"]).await;
+            let expanded = run(&repo, &["check-ref-format", "--branch", "@{-1}"]).await;
+            assert_eq!(
+                expanded.trim(),
+                "Feat",
+                "fixture sanity: git expands @{{-1}}"
+            );
+            let before = case_twin_snapshot(&repo).await;
+            let state = AppState::default();
+            let result = if rename {
+                git_rename_branch_core(&state, repo.clone(), home.clone(), "@{-1}".into())
+                    .await
+                    .map(drop)
+            } else {
+                git_create_branch_core(&state, repo.clone(), "@{-1}".into(), false, None, false)
+                    .await
+            };
+            assert!(
+                matches!(&result, Err(AppError::InvalidArgument(m))
+                    if m == "invalid branch name: @{-1}"),
+                "rename={rename}: {result:?}"
+            );
+            let listed = case_twin_listed(&repo).await;
+            assert!(
+                !listed.iter().any(|b| b == "Feat"),
+                "rename={rename}: {listed:?}"
+            );
+            assert!(
+                listed.iter().any(|b| b == "feat"),
+                "rename={rename}: {listed:?}"
+            );
+            assert!(listed.contains(&home), "rename={rename}: {listed:?}");
+            assert_eq!(case_twin_snapshot(&repo).await, before, "rename={rename}");
+        }
+    }
+
+    /// git stores a branch literally named `@` and `branch -m` moves it by that name, so
+    /// the rename takes it as its old name end to end, HEAD left on its own branch.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn rename_moves_a_branch_literally_named_at() {
+        let _serialized = crate::local_prs::tests::store_dir_lock();
+        let store_dir = tempfile::tempdir().unwrap();
+        let _override = crate::local_prs::tests::StoreDirOverride::set(store_dir.path());
+        let (_g, base) = temp_base("rename-literal-at");
+        let repo = base.to_string_lossy().into_owned();
+        init_repo(&repo, "r.txt").await;
+        let head = symbolic_head(&repo).await;
+        run(&repo, &["update-ref", "refs/heads/@", "HEAD"]).await;
+        let result =
+            git_rename_branch_core(&AppState::default(), repo.clone(), "@".into(), "at".into())
+                .await;
+        assert!(result.is_ok(), "{result:?}");
+        let listed = case_twin_listed(&repo).await;
+        assert!(listed.iter().any(|b| b == "at"), "{listed:?}");
+        assert!(!listed.iter().any(|b| b == "@"), "{listed:?}");
+        assert_eq!(symbolic_head(&repo).await, head);
+    }
+
+    /// `@{-1}` as the old name names the previous branch, which git would rename: refused
+    /// as a branch name, that branch where it was.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn rename_refuses_a_previous_branch_expression_as_the_old_name() {
+        let _serialized = crate::local_prs::tests::store_dir_lock();
+        let store_dir = tempfile::tempdir().unwrap();
+        let _override = crate::local_prs::tests::StoreDirOverride::set(store_dir.path());
+        let (_g, base) = temp_base("rename-previous-old-name");
+        let repo = base.to_string_lossy().into_owned();
+        init_repo(&repo, "r.txt").await;
+        let home = run(&repo, &["branch", "--show-current"])
+            .await
+            .trim()
+            .to_string();
+        run(&repo, &["switch", "-c", "prev-old"]).await;
+        run(&repo, &["switch", &home]).await;
+        let before = case_twin_snapshot(&repo).await;
+        let result = git_rename_branch_core(
+            &AppState::default(),
+            repo.clone(),
+            "@{-1}".into(),
+            "prev-new".into(),
+        )
+        .await;
+        assert!(
+            matches!(&result, Err(AppError::InvalidArgument(m))
+                if m == "invalid branch name: @{-1}"),
+            "{result:?}"
+        );
+        let listed = case_twin_listed(&repo).await;
+        assert!(listed.iter().any(|b| b == "prev-old"), "{listed:?}");
+        assert!(!listed.iter().any(|b| b == "prev-new"), "{listed:?}");
+        assert_eq!(case_twin_snapshot(&repo).await, before);
+    }
+
+    /// A name stored byte-exactly keeps git's own "already exists", alone and in a
+    /// repository that already holds its twin, on every disk.
+    #[tokio::test]
+    async fn create_of_an_existing_name_keeps_gits_answer_beside_a_case_twin() {
+        for twin_too in [false, true] {
+            for no_track in [false, true] {
+                let (_g, base) = temp_base("create-existing-case-twin");
+                let repo = base.to_string_lossy().into_owned();
+                init_repo(&repo, "r.txt").await;
+                let name = if twin_too {
+                    run(&repo, &["branch", "feat"]).await;
+                    run(&repo, &["pack-refs", "--all"]).await;
+                    // Beside a packed-only `feat` git mints the twin itself.
+                    run(&repo, &["branch", "Feat"]).await;
+                    "Feat"
+                } else {
+                    run(&repo, &["branch", "feat"]).await;
+                    "feat"
+                };
+                let row = format!("twin_too={twin_too} no_track={no_track}");
+                let result = git_create_branch_core(
+                    &AppState::default(),
+                    repo.clone(),
+                    name.into(),
+                    false,
+                    None,
+                    no_track,
+                )
+                .await;
+                assert!(
+                    matches!(&result, Err(AppError::Git { stderr, .. })
+                        if stderr.contains("already exists") && !stderr.contains("letter case")),
+                    "{row}: {result:?}"
+                );
+            }
+        }
+    }
+
+    /// A reftable repository keeps `Feat` and `feat` apart on any disk, so the create
+    /// succeeds. Returns early when this git can't create a reftable repository.
+    #[tokio::test]
+    async fn create_beside_a_case_twin_in_a_reftable_repository_succeeds() {
+        let (_g, base) = temp_base("reftable-case-twin");
+        let repo = base.to_string_lossy().into_owned();
+        let init = run_git_raw(
+            Some(&repo),
+            &["init", "-q", "--ref-format=reftable"],
+            TEST_GIT_HANG_GUARD,
+        )
+        .await
+        .unwrap();
+        if init.code != 0 {
+            eprintln!("note: this git can't create a reftable repo; skipping");
+            return;
+        }
+        run(&repo, &["config", "user.email", "t@t.local"]).await;
+        run(&repo, &["config", "user.name", "T"]).await;
+        commit_file(&repo, "a.txt", "seed\n").await;
+        run(&repo, &["branch", "feat"]).await;
+        assert!(!super::refs_can_alias(&repo).await);
+        git_create_branch_core(
+            &AppState::default(),
+            repo.clone(),
+            "Feat".into(),
+            false,
+            None,
+            false,
+        )
+        .await
+        .expect("the reftable create succeeds");
+        let listed = case_twin_listed(&repo).await;
+        assert!(listed.iter().any(|b| b == "Feat"), "{listed:?}");
+        assert!(listed.iter().any(|b| b == "feat"), "{listed:?}");
+    }
+
+    /// A twin minted while a create waits on the config-write mutex is refused there; the
+    /// `--no-track` arm waits on the mutex too.
+    #[tokio::test]
+    async fn create_refuses_a_case_twin_minted_during_the_mutex_wait() {
+        for no_track in [true, false] {
+            let (_g, base) = temp_base("create-case-twin-mutex");
+            let repo = base.to_string_lossy().into_owned();
+            init_repo(&repo, "r.txt").await;
+            let aliases = case_twin_alias_oracle(&repo).await;
+            let (holder, release) = hold_config_mutex(&repo).await;
+            let (events, waiting) = on_first_waiting();
+            let create = tokio::spawn({
+                let repo = repo.clone();
+                CONFIG_WRITE_LOCK_EVENTS.scope(events, async move {
+                    git_create_branch_core(
+                        &AppState::default(),
+                        repo,
+                        "Feat".into(),
+                        false,
+                        None,
+                        no_track,
+                    )
+                    .await
+                })
+            });
+            waiting
+                .await
+                .unwrap_or_else(|_| panic!("no_track={no_track}: the create reached the mutex"));
+            run(&repo, &["branch", "feat"]).await;
+            run(&repo, &["pack-refs", "--all"]).await;
+            release.send(()).unwrap();
+            holder.await.unwrap();
+            let result = tokio::time::timeout(TEST_GIT_HANG_GUARD, create)
+                .await
+                .expect("the create finishes once released")
+                .unwrap();
+            let listed = case_twin_listed(&repo).await;
+            if aliases {
+                assert!(
+                    matches!(&result, Err(AppError::Command(m)) if m == NEW_NAME_TWIN_REFUSAL),
+                    "no_track={no_track}: {result:?}"
+                );
+                assert!(!listed.iter().any(|b| b == "Feat"), "{listed:?}");
+            } else {
+                result.unwrap_or_else(|e| panic!("no_track={no_track}: {e:?}"));
+                assert!(listed.iter().any(|b| b == "Feat"), "{listed:?}");
+            }
+        }
+    }
+
+    /// Renaming `ctw-src` onto `CTW-dst` beside the packed-only `ctw-dst`, the twin minted
+    /// up front or while the rename waits on the config-write mutex: refused where refs
+    /// alias with both branches where they were, renamed where they don't.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn rename_refuses_a_case_twin_of_another_branch() {
+        let _serialized = crate::local_prs::tests::store_dir_lock();
+        let store_dir = tempfile::tempdir().unwrap();
+        let _override = crate::local_prs::tests::StoreDirOverride::set(store_dir.path());
+        let expected = "CTW-dst differs from the existing branch ctw-dst only in letter case, \
+            which this disk can't keep apart. Use a different name, or rename ctw-dst first.";
+        for during_wait in [false, true] {
+            let (_g, base) = temp_base("rename-case-twin");
+            let repo = base.to_string_lossy().into_owned();
+            init_repo(&repo, "r.txt").await;
+            // Branch names no other test uses: the marker root override is process-wide.
+            run(&repo, &["branch", "ctw-src"]).await;
+            let mint = |repo: String| async move {
+                run(&repo, &["branch", "ctw-dst"]).await;
+                run(&repo, &["pack-refs", "--all"]).await;
+            };
+            if !during_wait {
+                mint(repo.clone()).await;
+            }
+            let aliases = case_twin_alias_oracle(&repo).await;
+            let rename = |repo: String| async move {
+                git_rename_branch_core(
+                    &AppState::default(),
+                    repo,
+                    "ctw-src".into(),
+                    "CTW-dst".into(),
+                )
+                .await
+            };
+            let result = if during_wait {
+                let (holder, release) = hold_config_mutex(&repo).await;
+                let (events, waiting) = on_first_waiting();
+                let task =
+                    tokio::spawn(CONFIG_WRITE_LOCK_EVENTS.scope(events, rename(repo.clone())));
+                waiting.await.expect("the rename reached the mutex");
+                mint(repo.clone()).await;
+                release.send(()).unwrap();
+                holder.await.unwrap();
+                tokio::time::timeout(TEST_GIT_HANG_GUARD, task)
+                    .await
+                    .expect("the rename finishes once released")
+                    .unwrap()
+            } else {
+                rename(repo.clone()).await
+            };
+            let listed = case_twin_listed(&repo).await;
+            let row = format!("during_wait={during_wait}: {listed:?}");
+            assert!(listed.iter().any(|b| b == "ctw-dst"), "{row}");
+            if aliases {
+                assert!(
+                    matches!(&result, Err(AppError::Command(m)) if m == expected),
+                    "{row}: {result:?}"
+                );
+                assert!(listed.iter().any(|b| b == "ctw-src"), "{row}");
+                assert!(!listed.iter().any(|b| b == "CTW-dst"), "{row}");
+            } else {
+                result.unwrap_or_else(|e| panic!("{row}: {e:?}"));
+                assert!(!listed.iter().any(|b| b == "ctw-src"), "{row}");
+                assert!(listed.iter().any(|b| b == "CTW-dst"), "{row}");
+            }
+        }
+    }
+
+    /// A case-only rename of a packed branch whose exact new spelling is minted while it
+    /// waits on the config-write mutex is refused, with the minted branch where it was.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn a_case_only_rename_keeps_a_new_spelling_minted_during_its_wait() {
+        let _serialized = crate::local_prs::tests::store_dir_lock();
+        let store_dir = tempfile::tempdir().unwrap();
+        let _override = crate::local_prs::tests::StoreDirOverride::set(store_dir.path());
+        let (_g, base) = temp_base("rename-case-minted");
+        let repo = base.to_string_lossy().into_owned();
+        init_repo(&repo, "r.txt").await;
+        // Branch names no other test uses: the marker root override is process-wide.
+        run(&repo, &["branch", "cmw-topic"]).await;
+        run(&repo, &["pack-refs", "--all"]).await;
+        commit_file(&repo, "b.txt", "next\n").await;
+        let minted = full_ref_tip(&repo, "HEAD").await.unwrap();
+        let (holder, release) = hold_config_mutex(&repo).await;
+        let (events, waiting) = on_first_waiting();
+        let renamed = repo.clone();
+        let rename = async move {
+            let state = AppState::default();
+            git_rename_branch_core(&state, renamed, "cmw-topic".into(), "Cmw-topic".into()).await
+        };
+        let task = tokio::spawn(CONFIG_WRITE_LOCK_EVENTS.scope(events, rename));
+        waiting.await.expect("the rename reached the mutex");
+        run(&repo, &["update-ref", "refs/heads/Cmw-topic", &minted]).await;
+        release.send(()).unwrap();
+        holder.await.unwrap();
+        let result = tokio::time::timeout(TEST_GIT_HANG_GUARD, task)
+            .await
+            .expect("the rename finishes once released")
+            .unwrap();
+        assert!(result.is_err(), "{result:?}");
+        let tip = full_ref_tip(&repo, "refs/heads/Cmw-topic").await;
+        assert_eq!(tip, Some(minted), "the minted branch kept its tip");
+    }
+
+    /// Renaming a branch to its own case variant is never a twin refusal: packed or loose,
+    /// checked out or not, it succeeds and only the new spelling is stored.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn rename_to_its_own_case_variant_is_not_a_case_twin() {
+        let _serialized = crate::local_prs::tests::store_dir_lock();
+        let store_dir = tempfile::tempdir().unwrap();
+        let _override = crate::local_prs::tests::StoreDirOverride::set(store_dir.path());
+        for packed in [true, false] {
+            for checked_out in [false, true] {
+                let (_g, base) = temp_base("rename-own-case-twin");
+                let repo = base.to_string_lossy().into_owned();
+                init_repo(&repo, "r.txt").await;
+                // Branch names no other test uses: the marker root override is process-wide.
+                run(&repo, &["branch", "ctself-a"]).await;
+                if packed {
+                    run(&repo, &["pack-refs", "--all"]).await;
+                }
+                if checked_out {
+                    run(&repo, &["switch", "-q", "ctself-a"]).await;
+                }
+                let result = git_rename_branch_core(
+                    &AppState::default(),
+                    repo.clone(),
+                    "ctself-a".into(),
+                    "CTSELF-a".into(),
+                )
+                .await;
+                let listed = case_twin_listed(&repo).await;
+                let ours: Vec<&str> = listed
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|b| *b == "ctself-a" || *b == "CTSELF-a")
+                    .collect();
+                let row =
+                    format!("packed={packed} checked_out={checked_out}: {result:?} {listed:?}");
+                assert!(result.is_ok(), "{row}");
+                assert_eq!(ours, vec!["CTSELF-a"], "{row}");
+                if checked_out {
+                    let head = symbolic_head(&repo).await;
+                    let on = head.as_deref().and_then(|h| h.strip_prefix("refs/heads/"));
+                    assert_eq!(on, Some("CTSELF-a"), "{row}");
+                }
+            }
+        }
+    }
+
+    /// The entries of `.git/<dir>` read from the disk, so a test sees which spelling git
+    /// wrote rather than the one a folding disk resolves.
+    fn disk_names(repo: &str, dir: &str) -> Vec<String> {
+        std::fs::read_dir(std::path::Path::new(repo).join(".git").join(dir))
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect()
+    }
+
+    /// Renaming the loose `lcase-topic` (an upstream set, two reflog entries) to
+    /// `Lcase-topic` succeeds on every disk: the exact listing, the ref and reflog files
+    /// and the settings carry the new spelling, and the reflog keeps its history.
+    async fn case_only_rename_moves_a_loose_branch(checked_out: bool) {
+        let (_g, base) = temp_base("rename-case-only");
+        let repo = base.to_string_lossy().into_owned();
+        init_repo(&repo, "r.txt").await;
+        run(&repo, &["config", "core.logAllRefUpdates", "true"]).await;
+        // Branch names no other test uses: the marker root override is process-wide.
+        run(&repo, &["branch", "lcase-topic"]).await;
+        let tree = "HEAD^{tree}";
+        let next = run(&repo, &["commit-tree", tree, "-p", "HEAD", "-m", "next"]).await;
+        let msg = "second entry";
+        let target = next.trim();
+        run(
+            &repo,
+            &["update-ref", "-m", msg, "refs/heads/lcase-topic", target],
+        )
+        .await;
+        run(&repo, &["config", "branch.lcase-topic.remote", "origin"]).await;
+        let merge = "refs/heads/lcase-topic";
+        run(&repo, &["config", "branch.lcase-topic.merge", merge]).await;
+        if checked_out {
+            run(&repo, &["switch", "-q", "lcase-topic"]).await;
+        }
+        let aliases = case_twin_alias_oracle(&repo).await;
+        let row = format!("checked_out={checked_out} aliases={aliases}");
+        let mode = super::rename_mode(&repo, "lcase-topic", "Lcase-topic").await;
+        let expected = if aliases { "-M" } else { "-m" };
+        assert_eq!(mode.unwrap(), expected, "{row}");
+        let result = git_rename_branch_core(
+            &AppState::default(),
+            repo.clone(),
+            "lcase-topic".into(),
+            "Lcase-topic".into(),
+        )
+        .await;
+        assert!(result.is_ok(), "{row}: {result:?}");
+        let listed = case_twin_listed(&repo).await;
+        assert!(
+            listed.iter().any(|b| b == "Lcase-topic"),
+            "{row}: {listed:?}"
+        );
+        assert!(
+            !listed.iter().any(|b| b == "lcase-topic"),
+            "{row}: {listed:?}"
+        );
+        for dir in ["refs/heads", "logs/refs/heads"] {
+            let names = disk_names(&repo, dir);
+            assert!(
+                names.iter().any(|n| n == "Lcase-topic"),
+                "{row} {dir}: {names:?}"
+            );
+            assert!(
+                !names.iter().any(|n| n == "lcase-topic"),
+                "{row} {dir}: {names:?}"
+            );
+        }
+        assert_eq!(
+            run(&repo, &["config", "branch.Lcase-topic.remote"])
+                .await
+                .trim(),
+            "origin",
+            "{row}"
+        );
+        assert_eq!(
+            run(&repo, &["config", "branch.Lcase-topic.merge"])
+                .await
+                .trim(),
+            merge,
+            "{row}"
+        );
+        assert_eq!(branch_section(&repo, "lcase-topic").await, "", "{row}");
+        let reflog = run(
+            &repo,
+            &["reflog", "show", "--format=%gs", "refs/heads/Lcase-topic"],
+        )
+        .await;
+        assert!(reflog.lines().any(|l| l == msg), "{row}: {reflog}");
+        assert!(
+            reflog
+                .lines()
+                .any(|l| l.starts_with("branch: Created from")),
+            "{row}: {reflog}"
+        );
+        if checked_out {
+            let head = symbolic_head(&repo).await;
+            assert_eq!(head.as_deref(), Some("refs/heads/Lcase-topic"), "{row}");
+        }
+    }
+
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn case_only_rename_moves_a_loose_branch_not_checked_out() {
+        let _serialized = crate::local_prs::tests::store_dir_lock();
+        let store_dir = tempfile::tempdir().unwrap();
+        let _override = crate::local_prs::tests::StoreDirOverride::set(store_dir.path());
+        case_only_rename_moves_a_loose_branch(false).await;
+    }
+
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn case_only_rename_moves_a_loose_branch_checked_out() {
+        let _serialized = crate::local_prs::tests::store_dir_lock();
+        let store_dir = tempfile::tempdir().unwrap();
+        let _override = crate::local_prs::tests::StoreDirOverride::set(store_dir.path());
+        case_only_rename_moves_a_loose_branch(true).await;
+    }
+
+    /// Renaming the loose `lcase-twin` (at `next`) to `Lcase-twin`, a packed branch of its
+    /// own (at the seed): git refuses as the name exists, on every disk (where refs alias the
+    /// two share one loose spelling), and both refs stay where they were. The refs are
+    /// asserted before the verdict, so a replace shows as the move it made.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn case_only_rename_onto_a_real_twin_is_refused() {
+        let _serialized = crate::local_prs::tests::store_dir_lock();
+        let store_dir = tempfile::tempdir().unwrap();
+        let _override = crate::local_prs::tests::StoreDirOverride::set(store_dir.path());
+        let (_g, base) = temp_base("rename-case-only-twin");
+        let repo = base.to_string_lossy().into_owned();
+        init_repo(&repo, "r.txt").await;
+        let seed = full_ref_tip(&repo, "HEAD").await.unwrap();
+        run(&repo, &["update-ref", "refs/heads/Lcase-twin", &seed]).await;
+        run(&repo, &["pack-refs", "--all"]).await;
+        let next = run(
+            &repo,
+            &["commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "n"],
+        )
+        .await;
+        let next = next.trim().to_string();
+        run(&repo, &["update-ref", "refs/heads/lcase-twin", &next]).await;
+        let aliases = case_twin_alias_oracle(&repo).await;
+        let pairs = || async {
+            run(
+                &repo,
+                &[
+                    "for-each-ref",
+                    "--format=%(refname) %(objectname)",
+                    "refs/heads/",
+                ],
+            )
+            .await
+        };
+        let before = pairs().await;
+        assert!(
+            before.contains(&format!("refs/heads/Lcase-twin {seed}")),
+            "{before}"
+        );
+        assert!(
+            before.contains(&format!("refs/heads/lcase-twin {next}")),
+            "{before}"
+        );
+        let result = git_rename_branch_core(
+            &AppState::default(),
+            repo.clone(),
+            "lcase-twin".into(),
+            "Lcase-twin".into(),
+        )
+        .await;
+        assert_eq!(pairs().await, before, "aliases={aliases}");
+        assert!(
+            matches!(&result, Err(AppError::Git { stderr, .. })
+                if stderr.contains("a branch named 'Lcase-twin' already exists")),
+            "aliases={aliases}: {result:?}"
+        );
+    }
+
+    /// A repository with the loose `<dir>/leaf` (upstream set) beside the sibling
+    /// `<dir>/other`, and the alias oracle's verdict.
+    async fn case_dir_fixture(tag: &str, dir: &str) -> (tempfile::TempDir, String, bool) {
+        let (g, base) = temp_base(tag);
+        let repo = base.to_string_lossy().into_owned();
+        init_repo(&repo, "r.txt").await;
+        // Branch names no other test uses: the marker root override is process-wide.
+        let leaf = format!("{dir}/leaf");
+        run(&repo, &["branch", &leaf]).await;
+        run(&repo, &["branch", &format!("{dir}/other")]).await;
+        run(
+            &repo,
+            &["config", &format!("branch.{leaf}.remote"), "origin"],
+        )
+        .await;
+        let merge = super::branch_full_ref(&leaf).unwrap();
+        run(&repo, &["config", &format!("branch.{leaf}.merge"), &merge]).await;
+        let aliases = case_twin_alias_oracle(&repo).await;
+        (g, repo, aliases)
+    }
+
+    /// Every branch with its object id, read with raw git.
+    async fn branch_pairs(repo: &str) -> String {
+        run(
+            repo,
+            &[
+                "for-each-ref",
+                "--format=%(refname) %(objectname)",
+                "refs/heads/",
+            ],
+        )
+        .await
+    }
+
+    /// A case change in the DIRECTORY part (`Xcdir/leaf` to `xcdir/leaf`, a sibling in the
+    /// folder) keeps `-m` on every store, since the disk keeps the shared folder's spelling:
+    /// refused with git's "already exists" where refs alias, refs and settings untouched;
+    /// renamed where they can't.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn case_only_rename_of_a_directory_part_keeps_the_plain_move() {
+        let _serialized = crate::local_prs::tests::store_dir_lock();
+        let store_dir = tempfile::tempdir().unwrap();
+        let _override = crate::local_prs::tests::StoreDirOverride::set(store_dir.path());
+        let (_g, repo, aliases) = case_dir_fixture("rename-case-dir", "Xcdir").await;
+        let mode = super::rename_mode(&repo, "Xcdir/leaf", "xcdir/leaf").await;
+        assert_eq!(mode.unwrap(), "-m", "aliases={aliases}");
+        let (before, section) = (
+            branch_pairs(&repo).await,
+            branch_section(&repo, "Xcdir/leaf").await,
+        );
+        let result = git_rename_branch_core(
+            &AppState::default(),
+            repo.clone(),
+            "Xcdir/leaf".into(),
+            "xcdir/leaf".into(),
+        )
+        .await;
+        let listed = case_twin_listed(&repo).await;
+        let row = format!("aliases={aliases}: {result:?} {listed:?}");
+        if aliases {
+            assert_eq!(branch_pairs(&repo).await, before, "{row}");
+            assert_eq!(branch_section(&repo, "Xcdir/leaf").await, section, "{row}");
+            assert_eq!(branch_section(&repo, "xcdir/leaf").await, "", "{row}");
+            assert!(
+                matches!(&result, Err(AppError::Git { stderr, .. })
+                    if stderr.contains("a branch named 'xcdir/leaf' already exists")),
+                "{row}"
+            );
+        } else {
+            assert!(result.is_ok(), "{row}");
+            assert!(listed.iter().any(|b| b == "xcdir/leaf"), "{row}");
+            assert!(!listed.iter().any(|b| b == "Xcdir/leaf"), "{row}");
+        }
+    }
+
+    /// A case change in the last part only (`Xldir/leaf` to `Xldir/LEAF`, a sibling in the
+    /// folder) takes `-M` where refs alias and succeeds: the new spelling is listed, the
+    /// sibling untouched, the settings moved.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn case_only_rename_of_the_last_part_beside_a_sibling_moves_the_branch() {
+        let _serialized = crate::local_prs::tests::store_dir_lock();
+        let store_dir = tempfile::tempdir().unwrap();
+        let _override = crate::local_prs::tests::StoreDirOverride::set(store_dir.path());
+        let (_g, repo, aliases) = case_dir_fixture("rename-case-leaf", "Xldir").await;
+        let mode = super::rename_mode(&repo, "Xldir/leaf", "Xldir/LEAF").await;
+        let expected = if aliases { "-M" } else { "-m" };
+        assert_eq!(mode.unwrap(), expected, "aliases={aliases}");
+        let sibling = full_ref_tip(&repo, "refs/heads/Xldir/other").await;
+        let result = git_rename_branch_core(
+            &AppState::default(),
+            repo.clone(),
+            "Xldir/leaf".into(),
+            "Xldir/LEAF".into(),
+        )
+        .await;
+        let listed = case_twin_listed(&repo).await;
+        let row = format!("aliases={aliases}: {result:?} {listed:?}");
+        assert!(result.is_ok(), "{row}");
+        assert!(listed.iter().any(|b| b == "Xldir/LEAF"), "{row}");
+        assert!(!listed.iter().any(|b| b == "Xldir/leaf"), "{row}");
+        assert!(listed.iter().any(|b| b == "Xldir/other"), "{row}");
+        let after = full_ref_tip(&repo, "refs/heads/Xldir/other").await;
+        assert_eq!(after, sibling, "{row}");
+        assert_eq!(branch_section(&repo, "Xldir/leaf").await, "", "{row}");
+        let moved = branch_section(&repo, "Xldir/LEAF").await;
+        assert!(moved.contains(".remote origin"), "{row}: {moved}");
+        assert!(
+            moved.contains(".merge refs/heads/Xldir/leaf"),
+            "{row}: {moved}"
+        );
+    }
+
+    /// A reftable repository with one commit, whose ref names never alias; `None` with a
+    /// note only when this git says it doesn't know the option or the format, so any
+    /// other init failure fails the test.
+    async fn reftable_rename_repo(tag: &str) -> Option<(tempfile::TempDir, String)> {
+        let (g, base) = temp_base(tag);
+        let repo = base.to_string_lossy().into_owned();
+        let init = run_git_raw(
+            Some(&repo),
+            &["init", "-q", "--ref-format=reftable"],
+            TEST_GIT_HANG_GUARD,
+        )
+        .await
+        .unwrap();
+        if init.code != 0 {
+            let stderr = init.stderr.to_lowercase();
+            let unsupported = init.code == 129
+                || stderr.contains("unknown option")
+                || stderr.contains("unknown ref storage format");
+            assert!(unsupported, "reftable init failed: {}", init.stderr);
+            eprintln!("note: this git can't create a reftable repo; skipping");
+            return None;
+        }
+        run(&repo, &["config", "user.email", "t@t.local"]).await;
+        run(&repo, &["config", "user.name", "T"]).await;
+        commit_file(&repo, "a.txt", "seed\n").await;
+        assert!(!super::refs_can_alias_strict(&repo).await.unwrap());
+        Some((g, repo))
+    }
+
+    /// Where ref names can't alias, a case-only rename keeps `-m` and still succeeds,
+    /// leaving only the new spelling stored.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn case_only_rename_where_names_cannot_alias_keeps_the_plain_move() {
+        let _serialized = crate::local_prs::tests::store_dir_lock();
+        let store_dir = tempfile::tempdir().unwrap();
+        let _override = crate::local_prs::tests::StoreDirOverride::set(store_dir.path());
+        let Some((_g, repo)) = reftable_rename_repo("rename-case-only-reftable").await else {
+            return;
+        };
+        run(&repo, &["branch", "rtcase-topic"]).await;
+        let mode = super::rename_mode(&repo, "rtcase-topic", "Rtcase-topic").await;
+        assert_eq!(mode.unwrap(), "-m");
+        let result = git_rename_branch_core(
+            &AppState::default(),
+            repo.clone(),
+            "rtcase-topic".into(),
+            "Rtcase-topic".into(),
+        )
+        .await;
+        assert!(result.is_ok(), "{result:?}");
+        let listed = case_twin_listed(&repo).await;
+        assert!(listed.iter().any(|b| b == "Rtcase-topic"), "{listed:?}");
+        assert!(!listed.iter().any(|b| b == "rtcase-topic"), "{listed:?}");
+    }
+
+    /// Where ref names can't alias, both spellings are ordinary branches: the rename of one
+    /// onto the other is refused as the name exists, and both stay where they were.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn case_only_rename_onto_a_twin_where_names_cannot_alias_is_refused() {
+        let _serialized = crate::local_prs::tests::store_dir_lock();
+        let store_dir = tempfile::tempdir().unwrap();
+        let _override = crate::local_prs::tests::StoreDirOverride::set(store_dir.path());
+        let Some((_g, repo)) = reftable_rename_repo("rename-twin-reftable").await else {
+            return;
+        };
+        run(&repo, &["branch", "Rtcase-twin"]).await;
+        commit_file(&repo, "b.txt", "next\n").await;
+        run(&repo, &["branch", "rtcase-twin"]).await;
+        let pairs = || async {
+            run(
+                &repo,
+                &[
+                    "for-each-ref",
+                    "--format=%(refname) %(objectname)",
+                    "refs/heads/",
+                ],
+            )
+            .await
+        };
+        let before = pairs().await;
+        let tips: Vec<&str> = before
+            .lines()
+            .filter(|l| {
+                l.starts_with("refs/heads/Rtcase-twin ") || l.starts_with("refs/heads/rtcase-twin ")
+            })
+            .collect();
+        assert_eq!(tips.len(), 2, "{before}");
+        assert_ne!(
+            tips[0].split(' ').nth(1),
+            tips[1].split(' ').nth(1),
+            "{before}"
+        );
+        let result = git_rename_branch_core(
+            &AppState::default(),
+            repo.clone(),
+            "rtcase-twin".into(),
+            "Rtcase-twin".into(),
+        )
+        .await;
+        assert_eq!(pairs().await, before);
+        assert!(
+            matches!(&result, Err(AppError::Git { stderr, .. })
+                if stderr.contains("a branch named 'Rtcase-twin' already exists")),
+            "{result:?}"
+        );
+    }
+
+    /// A create through a LINKED worktree beside a packed-only twin in the common store:
+    /// the listing, the disk probe and the mutex all key on the common dir.
+    #[tokio::test]
+    async fn create_through_a_linked_worktree_refuses_a_case_twin() {
+        for (checkout, no_track) in [(true, false), (false, true)] {
+            let (g, repo, aliases) =
+                case_twin_fixture("linked-case-twin", TwinStorage::PackedOnly).await;
+            let wt = g.path().join("wt").to_string_lossy().into_owned();
+            run(&repo, &["worktree", "add", "-q", "--detach", &wt]).await;
+            assert_eq!(super::refs_can_alias(&wt).await, aliases, "{wt}");
+            let before = case_twin_snapshot(&wt).await;
+            let row = format!("checkout={checkout} no_track={no_track}");
+            let result = git_create_branch_core(
+                &AppState::default(),
+                wt.clone(),
+                "Feat".into(),
+                checkout,
+                None,
+                no_track,
+            )
+            .await;
+            let listed = case_twin_listed(&repo).await;
+            if aliases {
+                assert!(
+                    matches!(&result, Err(AppError::Command(m)) if m == NEW_NAME_TWIN_REFUSAL),
+                    "{row}: {result:?}"
+                );
+                assert!(!listed.iter().any(|b| b == "Feat"), "{row}: {listed:?}");
+                assert_eq!(case_twin_snapshot(&wt).await, before, "{row}");
+            } else {
+                result.unwrap_or_else(|e| panic!("{row}: {e:?}"));
+                assert!(listed.iter().any(|b| b == "Feat"), "{row}: {listed:?}");
+                assert!(listed.iter().any(|b| b == "feat"), "{row}: {listed:?}");
+            }
+        }
+    }
+
+    /// Checking out `origin/Feat` beside the packed-only `feat`: refused before the switch
+    /// where refs alias, leaving HEAD, the branches and the config as they were; a new
+    /// `Feat` tracking `origin/Feat` where they don't.
+    #[tokio::test]
+    async fn remote_checkout_refuses_a_case_twin() {
+        let (_g, repo, aliases) =
+            case_twin_fixture("remote-case-twin", TwinStorage::PackedOnly).await;
+        run(&repo, &["remote", "add", "origin", &repo]).await;
+        run(&repo, &["update-ref", "refs/remotes/origin/Feat", "HEAD"]).await;
+        let feat = full_ref_tip(&repo, "refs/heads/feat").await;
+        let before = case_twin_snapshot(&repo).await;
+        let result = git_checkout_remote_branch_core(
+            &AppState::default(),
+            repo.clone(),
+            "origin".into(),
+            "Feat".into(),
+        )
+        .await;
+        let listed = case_twin_listed(&repo).await;
+        if aliases {
+            assert!(
+                matches!(&result, Err(AppError::Command(m)) if m == NEW_NAME_TWIN_REFUSAL),
+                "{result:?}"
+            );
+            assert!(!listed.iter().any(|b| b == "Feat"), "{listed:?}");
+            assert!(listed.iter().any(|b| b == "feat"), "{listed:?}");
+            assert_eq!(case_twin_snapshot(&repo).await, before);
+            assert_eq!(branch_section(&repo, "Feat").await, "");
+        } else {
+            result.unwrap_or_else(|e| panic!("{e:?}"));
+            assert!(listed.iter().any(|b| b == "Feat"), "{listed:?}");
+            assert_eq!(
+                symbolic_head(&repo).await.as_deref(),
+                Some("refs/heads/Feat")
+            );
+            assert_eq!(
+                run(&repo, &["config", "--get", "branch.Feat.merge"])
+                    .await
+                    .trim(),
+                "refs/heads/Feat"
+            );
+        }
+        assert_eq!(full_ref_tip(&repo, "refs/heads/feat").await, feat);
+    }
+
+    /// Checking out `Feat` from a remote named `team/fork` creates `Feat` tracking
+    /// `team/fork/Feat`, never the `fork/Feat` git derives from the start ref alone; beside
+    /// a packed-only `feat` where refs alias, it is refused with the twin sentence and
+    /// creates nothing.
+    #[tokio::test]
+    async fn remote_checkout_under_a_slash_named_remote_creates_the_named_branch() {
+        for twin in [false, true] {
+            let (_g, repo, refused) = if twin {
+                case_twin_fixture("slash-remote-twin", TwinStorage::PackedOnly).await
+            } else {
+                let (g, base) = temp_base("slash-remote");
+                let repo = base.join("repo").to_string_lossy().into_owned();
+                std::fs::create_dir_all(&repo).unwrap();
+                init_repo(&repo, "r.txt").await;
+                (g, repo, false)
+            };
+            run(&repo, &["remote", "add", "team/fork", &repo]).await;
+            run(
+                &repo,
+                &["update-ref", "refs/remotes/team/fork/Feat", "HEAD"],
+            )
+            .await;
+            let before = case_twin_snapshot(&repo).await;
+            let result = git_checkout_remote_branch_core(
+                &AppState::default(),
+                repo.clone(),
+                "team/fork".into(),
+                "Feat".into(),
+            )
+            .await;
+            let listed = case_twin_listed(&repo).await;
+            let row = format!("twin={twin}");
+            assert!(
+                !listed.iter().any(|b| b == "fork/Feat"),
+                "{row}: {listed:?}"
+            );
+            if refused {
+                assert!(
+                    matches!(&result, Err(AppError::Command(m)) if m == NEW_NAME_TWIN_REFUSAL),
+                    "{row}: {result:?}"
+                );
+                assert!(!listed.iter().any(|b| b == "Feat"), "{row}: {listed:?}");
+                assert_eq!(case_twin_snapshot(&repo).await, before, "{row}");
+            } else {
+                result.unwrap_or_else(|e| panic!("{row}: {e:?}"));
+                assert!(listed.iter().any(|b| b == "Feat"), "{row}: {listed:?}");
+                assert_eq!(
+                    symbolic_head(&repo).await.as_deref(),
+                    Some("refs/heads/Feat"),
+                    "{row}"
+                );
+                assert_eq!(
+                    upstream_of(&repo, "Feat").await.as_deref(),
+                    Some("team/fork/Feat"),
+                    "{row}"
+                );
+            }
+        }
+    }
+
+    /// The remote rename: its check, its act, and the leased delete. Every remote is a
+    /// local bare repository or an unroutable `.invalid` address.
+    mod remote_rename {
+        use super::super::{
+            git_rename_branch_core, git_rename_branch_remote_core, is_case_only_rename,
+            is_remote_rejection, live_pushed_tip, parse_remote_rename_read, pushed_branch_contains,
+            remote_rejection_detail, remote_rename_check, remote_side_refusal,
+            same_push_repository, set_branch_keep_local_core, unreachable_detail, OldKeptCause,
+            PushedCopy, RemoteRenameCheck, RemoteRenameOutcome, RemoteRenamePhase,
+            RemoteRenamePhaseHook, RemoteRenameRead, RemoteRenameRefusal, UpstreamSeen,
+            REMOTE_RENAME_PHASE_HOOK,
+        };
+        use super::{branch_exists, full_ref_tip, git_ok, run, temp_base};
+        use crate::error::AppError;
+        use crate::git::runner::{run_git_raw, TEST_GIT_HANG_GUARD};
+        use crate::state::AppState;
+        use std::rc::Rc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        const A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        const B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+        /// The local pull request store's process-wide override, on a folder of its own, for
+        /// as long as it is held: a rename's local pull request move reads that store.
+        /// Fields drop in order: the override restored, its folder deleted, the lock released.
+        struct StoreHold {
+            _override: crate::local_prs::tests::StoreDirOverride,
+            _dir: tempfile::TempDir,
+            _serialized: std::sync::MutexGuard<'static, ()>,
+        }
+
+        impl StoreHold {
+            fn take() -> Self {
+                let serialized = crate::local_prs::tests::store_dir_lock();
+                let dir = tempfile::tempdir().unwrap();
+                Self {
+                    _override: crate::local_prs::tests::StoreDirOverride::set(dir.path()),
+                    _dir: dir,
+                    _serialized: serialized,
+                }
+            }
+        }
+
+        /// A bare `remote.git` (HEAD on `main`) and `repo`, whose `old` (one commit past
+        /// `main`) tracks `origin/old`. `main` is checked out; no `refs/remotes/origin/HEAD`.
+        /// Holds the store, shared by a second fixture of the same test ([`fixture_beside`]):
+        /// the store lock is not reentrant.
+        struct Fixture {
+            _guard: tempfile::TempDir,
+            base: String,
+            bare: String,
+            repo: String,
+            main: String,
+            old: String,
+            _store: Rc<StoreHold>,
+        }
+
+        async fn commit(repo: &str, message: &str) {
+            std::fs::write(std::path::Path::new(repo).join("f.txt"), message).unwrap();
+            run(repo, &["add", "-A"]).await;
+            run(repo, &["commit", "-qm", message]).await;
+        }
+
+        async fn fixture(tag: &str) -> Fixture {
+            fixture_holding(tag, Rc::new(StoreHold::take())).await
+        }
+
+        /// A second fixture inside a test whose first, `f`, still holds the store.
+        async fn fixture_beside(f: &Fixture, tag: &str) -> Fixture {
+            fixture_holding(tag, f._store.clone()).await
+        }
+
+        async fn fixture_holding(tag: &str, store: Rc<StoreHold>) -> Fixture {
+            let (guard, base) = temp_base(tag);
+            let base_s = base.to_string_lossy().into_owned();
+            let bare = base.join("remote.git").to_string_lossy().into_owned();
+            let repo = base.join("repo").to_string_lossy().into_owned();
+            run(&base_s, &["init", "-q", "--bare", "-b", "main", &bare]).await;
+            run(&base_s, &["init", "-q", "-b", "main", &repo]).await;
+            run(&repo, &["config", "user.email", "t@t.local"]).await;
+            run(&repo, &["config", "user.name", "T"]).await;
+            commit(&repo, "seed").await;
+            run(&repo, &["remote", "add", "origin", &bare]).await;
+            run(&repo, &["push", "-q", "origin", "main"]).await;
+            run(&repo, &["checkout", "-q", "-b", "old"]).await;
+            commit(&repo, "old work").await;
+            run(&repo, &["push", "-q", "-u", "origin", "old"]).await;
+            run(&repo, &["checkout", "-q", "main"]).await;
+            let main = full_ref_tip(&repo, "refs/heads/main").await.unwrap();
+            let old = full_ref_tip(&repo, "refs/heads/old").await.unwrap();
+            Fixture {
+                _guard: guard,
+                base: base_s,
+                bare,
+                repo,
+                main,
+                old,
+                _store: store,
+            }
+        }
+
+        /// A second clone of the bare remote, with an identity and `old` checked out.
+        async fn second_clone(f: &Fixture) -> String {
+            let c2 = format!("{}/c2", f.base);
+            run(&f.base, &["clone", "-q", &f.bare, &c2]).await;
+            run(&c2, &["config", "user.email", "c@t.local"]).await;
+            run(&c2, &["config", "user.name", "C"]).await;
+            run(&c2, &["checkout", "-q", "-b", "old", "origin/old"]).await;
+            c2
+        }
+
+        async fn remote_tip(f: &Fixture, branch: &str) -> Option<String> {
+            full_ref_tip(&f.bare, &super::super::branch_full_ref(branch).unwrap()).await
+        }
+
+        async fn config_get(repo: &str, key: &str) -> String {
+            run_git_raw(Some(repo), &["config", "--get", key], TEST_GIT_HANG_GUARD)
+                .await
+                .unwrap()
+                .stdout_lossy()
+                .trim()
+                .to_string()
+        }
+
+        async fn remote_refs(f: &Fixture) -> String {
+            run(
+                &f.bare,
+                &["for-each-ref", "--format=%(refname) %(objectname)"],
+            )
+            .await
+        }
+
+        fn hook_at<F, Fut>(at: RemoteRenamePhase, step: F) -> RemoteRenamePhaseHook
+        where
+            F: Fn() -> Fut + Send + Sync + 'static,
+            Fut: std::future::Future<Output = ()> + Send + 'static,
+        {
+            let step = Arc::new(step);
+            Arc::new(move |phase| {
+                let step = step.clone();
+                Box::pin(async move {
+                    if phase == at {
+                        step().await;
+                    }
+                })
+            })
+        }
+
+        async fn act(f: &Fixture, new: &str, expected: Option<&str>) -> RemoteRenameOutcome {
+            git_rename_branch_remote_core(
+                &AppState::default(),
+                f.repo.clone(),
+                "old".into(),
+                new.into(),
+                "origin".into(),
+                expected.map(str::to_string),
+            )
+            .await
+            .unwrap()
+        }
+
+        async fn act_hooked(f: &Fixture, hook: RemoteRenamePhaseHook) -> RemoteRenameOutcome {
+            REMOTE_RENAME_PHASE_HOOK
+                .scope(hook, act(f, "new", None))
+                .await
+        }
+
+        async fn set_url(f: &Fixture, url: &str) {
+            run(&f.repo, &["remote", "set-url", "origin", url]).await;
+            crate::git::remote::invalidate_remote_url_cache(&f.repo, "origin");
+        }
+
+        /// The act's refusal on `new`, asserting nothing was renamed here or there.
+        async fn refusal(f: &Fixture, new: &str, expected: Option<&str>) -> RemoteRenameRefusal {
+            let before = remote_refs(f).await;
+            let outcome = act(f, new, expected).await;
+            let RemoteRenameOutcome::Refused { refusal } = outcome else {
+                panic!("{new}: expected a refusal, got {outcome:?}");
+            };
+            assert!(branch_exists(&f.repo, "old").await, "{refusal:?}: old kept");
+            if new != "Old" {
+                assert!(
+                    !branch_exists(&f.repo, new).await,
+                    "{refusal:?}: {new} absent"
+                );
+            }
+            assert_eq!(
+                remote_refs(f).await,
+                before,
+                "{refusal:?}: remote unchanged"
+            );
+            refusal
+        }
+
+        /// [`refusal`], then the same with the remote unreachable: a local refusal fires
+        /// before the network read.
+        async fn local_refusal(f: &Fixture, new: &str) -> RemoteRenameRefusal {
+            let reachable = refusal(f, new, None).await;
+            set_url(f, &format!("{}/missing.git", f.base)).await;
+            let offline = refusal(f, new, None).await;
+            set_url(f, &f.bare).await;
+            assert_eq!(offline, reachable, "the remote's reach changed the verdict");
+            reachable
+        }
+
+        #[test]
+        fn remote_rename_wire_shapes_are_camel_case() {
+            use serde_json::{json, to_value};
+            let rows = [
+                (
+                    to_value(RemoteRenameRefusal::NotTracking).unwrap(),
+                    json!({"code": "notTracking"}),
+                ),
+                (
+                    to_value(RemoteRenameRefusal::PushUrlDiffers).unwrap(),
+                    json!({"code": "pushUrlDiffers"}),
+                ),
+                (
+                    to_value(RemoteRenameRefusal::NewNotFetched).unwrap(),
+                    json!({"code": "newNotFetched"}),
+                ),
+                (
+                    to_value(RemoteRenameRefusal::OldFetchedByName).unwrap(),
+                    json!({"code": "oldFetchedByName"}),
+                ),
+                (
+                    to_value(RemoteRenameRefusal::PushesElsewhere {
+                        push_remote: "fork".into(),
+                    })
+                    .unwrap(),
+                    json!({"code": "pushesElsewhere", "pushRemote": "fork"}),
+                ),
+                (
+                    to_value(RemoteRenameRefusal::Unreachable { detail: "d".into() }).unwrap(),
+                    json!({"code": "unreachable", "detail": "d"}),
+                ),
+                (
+                    to_value(RemoteRenameCheck::Clear { old_tip: A.into() }).unwrap(),
+                    json!({"status": "clear", "oldTip": A}),
+                ),
+                (
+                    to_value(RemoteRenameCheck::Refused {
+                        refusal: RemoteRenameRefusal::RemoteAhead,
+                    })
+                    .unwrap(),
+                    json!({"status": "refused", "refusal": {"code": "remoteAhead"}}),
+                ),
+                (
+                    to_value(OldKeptCause::NotInPush).unwrap(),
+                    json!({"reason": "notInPush"}),
+                ),
+                (
+                    to_value(OldKeptCause::Unverified).unwrap(),
+                    json!({"reason": "unverified"}),
+                ),
+                (
+                    to_value(OldKeptCause::Rejected {
+                        detail: "no".into(),
+                    })
+                    .unwrap(),
+                    json!({"reason": "rejected", "detail": "no"}),
+                ),
+                (
+                    to_value(RemoteRenameOutcome::Renamed { warning: None }).unwrap(),
+                    json!({"status": "renamed", "warning": null}),
+                ),
+                (
+                    to_value(RemoteRenameOutcome::OldKept {
+                        warning: Some("w".into()),
+                        cause: OldKeptCause::Moved,
+                    })
+                    .unwrap(),
+                    json!({"status": "oldKept", "warning": "w", "cause": {"reason": "moved"}}),
+                ),
+            ];
+            for (got, want) in rows {
+                assert_eq!(got, want);
+            }
+            let failed = to_value(RemoteRenameOutcome::PushFailed {
+                warning: None,
+                error: AppError::Command("x".into()),
+            })
+            .unwrap();
+            assert_eq!(failed["status"], "pushFailed");
+            assert_eq!(failed["error"]["message"], "x");
+            let kept = to_value(OldKeptCause::Failed {
+                error: AppError::Command("y".into()),
+            })
+            .unwrap();
+            assert_eq!(kept["reason"], "failed");
+            assert_eq!(kept["error"]["message"], "y");
+            let old_fetched = to_value(RemoteRenameRefusal::OldFetchedByName).unwrap();
+            let text = format!("{failed}{kept}{old_fetched}");
+            for snake in [
+                "old_tip",
+                "push_failed",
+                "old_kept",
+                "not_in_push",
+                "is_draft",
+                "old_fetched_by_name",
+            ] {
+                assert!(!text.contains(snake), "{snake} in {text}");
+            }
+        }
+
+        #[test]
+        fn same_push_repository_compares_repository_identity() {
+            let rows: [(&str, &[&str], bool); 29] = [
+                // A scheme's default port is the port git uses when the URL names none.
+                ("https://h:443/o/r.git", &["https://h/o/r.git"], true),
+                ("http://h/o/r.git", &["http://h:80/o/r.git"], true),
+                ("ssh://git@h:22/o/r.git", &["git@h:o/r.git"], true),
+                ("git+ssh://git@h:22/o/r.git", &["ssh://git@h/o/r.git"], true),
+                ("https://h:80/o/r.git", &["https://h/o/r.git"], false),
+                ("ssh://git@h:2222/o/r.git", &["git@h:o/r.git"], false),
+                // A missing ssh user is still another user.
+                ("ssh://h:22/o/r.git", &["git@h:o/r.git"], false),
+                // Within one transport family the port and the ssh user tell two
+                // repositories apart; across families each serves its own port.
+                (
+                    "ssh://git@host:2222/a/b.git",
+                    &["ssh://git@host:2200/a/b.git"],
+                    false,
+                ),
+                (
+                    "https://host:8443/a/b.git",
+                    &["https://host:9443/a/b.git"],
+                    false,
+                ),
+                ("alice@host:repo.git", &["bob@host:repo.git"], false),
+                (
+                    "ssh://git@host:2222/a/b.git",
+                    &["https://host/a/b.git"],
+                    true,
+                ),
+                (
+                    "https://github.com/a/b.git",
+                    &["git@github.com:a/b.git"],
+                    true,
+                ),
+                (
+                    "https://GitHub.com/a/b",
+                    &["ssh://git@github.com/a/b.git/"],
+                    true,
+                ),
+                (
+                    "https://github.com/a/b.git",
+                    &["https://github.com/a/c.git"],
+                    false,
+                ),
+                (
+                    "https://github.com/a/b.git",
+                    &["https://gitlab.com/a/b.git"],
+                    false,
+                ),
+                (
+                    "https://github.com/a/b.git",
+                    &["https://github.com/a/b.git", "git@github.com:a/b.git"],
+                    false,
+                ),
+                ("/srv/x.git", &["/srv/x.git"], true),
+                ("/srv/x.git", &["/srv/x.git/"], false),
+                (
+                    "https://github.com/a/b.git",
+                    &["https://github.com/a/b.git"],
+                    true,
+                ),
+                ("https://github.com/a/b.git", &[], false),
+                // Edge whitespace passes only byte-equal, since the identity parse trims
+                // it: the four false scp, https and ssh rows pin that arm, and the two
+                // byte-equal true rows the pass ahead of it. The other `/srv` rows and the
+                // two-address row are guards that pass with or without the arm.
+                ("/srv/x.git", &["/srv/x.git "], false),
+                ("/srv/x.git ", &["/srv/x.git"], false),
+                ("git@h:o/r.git", &["git@h:o/r.git "], false),
+                ("https://h/o/r.git", &[" https://h/o/r.git"], false),
+                ("https://h/o/r.git", &["https://h/o/r.git\t"], false),
+                ("ssh://git@h/o/r.git ", &["git@h:o/r.git"], false),
+                ("https://h/o/r.git", &["https://h/o/r.git", ""], false),
+                ("/srv/x.git ", &["/srv/x.git "], true),
+                ("https://h/o/r.git ", &["https://h/o/r.git "], true),
+            ];
+            let wrong: Vec<_> = rows
+                .iter()
+                .filter(|(fetch, push, want)| same_push_repository(fetch, push) != *want)
+                .map(|(fetch, push, _)| format!("{fetch:?} vs {push:?}"))
+                .collect();
+            assert!(wrong.is_empty(), "wrong answers: {wrong:?}");
+        }
+
+        #[test]
+        fn remote_rename_read_counts_exact_rows_only() {
+            let read = |stdout: &str, new: Option<&str>| {
+                parse_remote_rename_read(stdout, "refs/heads/old", new)
+            };
+            let f1 = format!(
+                "ref: refs/heads/main\tHEAD\n{A}\tHEAD\n{A}\trefs/heads/old\n{B}\trefs/heads/x/refs/heads/old\n"
+            );
+            assert_eq!(
+                read(&f1, Some("refs/heads/new")),
+                RemoteRenameRead {
+                    default_ref: Some("refs/heads/main".into()),
+                    old_tip: Some(A.into()),
+                    new_exists: false,
+                }
+            );
+            // The tail-match decoys alone: neither name is listed.
+            let decoys =
+                format!("{B}\trefs/heads/x/refs/heads/old\n{B}\trefs/heads/y/refs/heads/new\n");
+            let only_decoys = read(&decoys, Some("refs/heads/new"));
+            assert_eq!(
+                only_decoys.old_tip, None,
+                "a tail match read as the old branch"
+            );
+            assert!(
+                !only_decoys.new_exists,
+                "a tail match read as the new branch"
+            );
+            assert_eq!(
+                remote_side_refusal(&only_decoys, "refs/heads/old", None),
+                Some(RemoteRenameRefusal::RemoteGone)
+            );
+            assert_eq!(read("abc123\trefs/heads/old\n", None).old_tip, None);
+            let upper = A.to_ascii_uppercase();
+            assert_eq!(
+                read(&format!("{upper}\trefs/heads/old\n"), None).old_tip,
+                Some(A.into())
+            );
+
+            let state =
+                |default_ref: Option<&str>, old_tip: Option<&str>, new_exists| RemoteRenameRead {
+                    default_ref: default_ref.map(str::to_string),
+                    old_tip: old_tip.map(str::to_string),
+                    new_exists,
+                };
+            use RemoteRenameRefusal as R;
+            let rows = [
+                (
+                    state(Some("refs/heads/old"), None, true),
+                    None,
+                    Some(R::RemoteDefault),
+                ),
+                (state(None, Some(A), false), None, None),
+                (
+                    state(Some("refs/heads/main"), Some(A), false),
+                    Some(upper.as_str()),
+                    None,
+                ),
+                (state(None, None, true), Some(A), Some(R::RemoteGone)),
+                (state(None, Some(A), true), Some(B), Some(R::Moved)),
+                (state(None, Some(A), true), Some(A), Some(R::NewExists)),
+            ];
+            for (row, expected, want) in rows {
+                assert_eq!(
+                    remote_side_refusal(&row, "refs/heads/old", expected),
+                    want,
+                    "{row:?}"
+                );
+            }
+        }
+
+        #[test]
+        fn rejection_and_unreachable_details_read_git_text() {
+            let deny = "remote: error: denying ref deletion for refs/heads/victim        \n\
+                        To C:/x/remote.git\n ! [remote rejected] victim (deletion prohibited)\n\
+                        error: failed to push some refs to 'C:/x/remote.git'\n";
+            assert_eq!(
+                remote_rejection_detail(deny),
+                "error: denying ref deletion for refs/heads/victim"
+            );
+            let current = "remote: error: refusing to delete the current branch: refs/heads/old\n\
+                           To C:/x/remote.git\n ! [remote rejected] old (deletion of the current branch prohibited)\n";
+            assert_eq!(
+                remote_rejection_detail(current),
+                "error: refusing to delete the current branch: refs/heads/old"
+            );
+            let checked_out =
+                "To C:/x/nb\n ! [remote rejected] old (branch is currently checked out)\n";
+            assert_eq!(
+                remote_rejection_detail(checked_out),
+                "branch is currently checked out"
+            );
+            let gh006 = "remote: error: GH006: Protected branch update failed for refs/heads/old.\n\
+                         remote: \nremote: - Cannot delete this branch\nremote: \n\
+                         To https://github.com/o/r.git\n ! [remote rejected] old (protected branch hook declined)\n";
+            assert_eq!(
+                remote_rejection_detail(gh006),
+                "error: GH006: Protected branch update failed for refs/heads/old.\n- Cannot delete this branch"
+            );
+            // Only a ref status line, colored or not, is the remote's rejection.
+            let colored = "To C:/x/nb\n \x1b[31m! [remote rejected]\x1b[m old (declined)\n";
+            let fatal_path = "fatal: could not read from 'C:/[remote rejected]/x.git'\n";
+            let rows = [
+                (deny, true),
+                (current, true),
+                (checked_out, true),
+                (gh006, true),
+                (colored, true),
+                (fatal_path, false),
+                ("remote: ! [remote rejected] old (hook text)\n", false),
+                ("", false),
+            ];
+            for (stderr, want) in rows {
+                assert_eq!(is_remote_rejection(stderr), want, "{stderr:?}");
+            }
+
+            let git = |stderr: &str| AppError::Git {
+                code: 128,
+                stderr: stderr.into(),
+            };
+            let missing = git(
+                "fatal: 'C:/x/missing.git' does not appear to be a git repository\n\
+                               fatal: Could not read from remote repository.\n",
+            );
+            assert_eq!(
+                unreachable_detail(&missing),
+                "'C:/x/missing.git' does not appear to be a git repository"
+            );
+            assert_eq!(unreachable_detail(&git("warning: w\nerror: e\n")), "e");
+            let timeout = AppError::Command("timed out".into());
+            assert_eq!(unreachable_detail(&timeout), timeout.to_string());
+
+            assert!(is_case_only_rename("feat", Some("Feat")));
+            assert!(!is_case_only_rename("feat", Some("feat")));
+            assert!(!is_case_only_rename("feat", Some("other")));
+            assert!(!is_case_only_rename("feat", None));
+        }
+
+        /// The whole act lands here and there, with the rename lock free while it pushes.
+        #[tokio::test]
+        async fn a_remote_rename_moves_the_branch_on_its_remote() {
+            let f = fixture("rr-happy").await;
+            run(&f.repo, &["branch", "other"]).await;
+            run(&f.repo, &["update-ref", "refs/remotes/origin/new", &f.main]).await;
+            let reached = Arc::new(AtomicUsize::new(0));
+            let (repo, bare, count) = (f.repo.clone(), f.bare.clone(), reached.clone());
+            let hook: RemoteRenamePhaseHook = Arc::new(move |phase| {
+                let (repo, bare, count) = (repo.clone(), bare.clone(), count.clone());
+                Box::pin(async move {
+                    let has = |repo: String, rev: &'static str| async move {
+                        git_ok(&repo, &["rev-parse", "--verify", "--quiet", rev]).await
+                    };
+                    match phase {
+                        RemoteRenamePhase::BeforePush => {
+                            assert!(has(repo.clone(), "refs/heads/new").await, "renamed here");
+                            assert!(!has(repo.clone(), "refs/heads/old").await, "old gone here");
+                            assert!(
+                                !has(repo.clone(), "refs/remotes/origin/new").await,
+                                "the stale tracking ref is gone before the push"
+                            );
+                        }
+                        RemoteRenamePhase::AfterPush => return,
+                        RemoteRenamePhase::BeforeDelete => {
+                            assert!(has(bare.clone(), "refs/heads/new").await, "new pushed");
+                            assert!(has(bare.clone(), "refs/heads/old").await, "old still there");
+                            let other = tokio::time::timeout(
+                                std::time::Duration::from_secs(30),
+                                git_rename_branch_core(
+                                    &AppState::default(),
+                                    repo.clone(),
+                                    "other".into(),
+                                    "other2".into(),
+                                ),
+                            )
+                            .await;
+                            assert!(
+                                matches!(other, Ok(Ok(_))),
+                                "the rename lock is free: {other:?}"
+                            );
+                        }
+                    }
+                    count.fetch_add(1, Ordering::SeqCst);
+                })
+            });
+            let outcome = act_hooked(&f, hook).await;
+            assert!(
+                matches!(outcome, RemoteRenameOutcome::Renamed { warning: None }),
+                "{outcome:?}"
+            );
+            assert_eq!(reached.load(Ordering::SeqCst), 2, "both hooks ran");
+            assert_eq!(remote_tip(&f, "new").await, Some(f.old.clone()));
+            assert_eq!(remote_tip(&f, "old").await, None);
+            assert_eq!(
+                config_get(&f.repo, "branch.new.merge").await,
+                "refs/heads/new"
+            );
+            assert_eq!(full_ref_tip(&f.repo, "refs/remotes/origin/old").await, None);
+            assert_eq!(
+                full_ref_tip(&f.repo, "refs/remotes/origin/new").await,
+                Some(f.old.clone()),
+                "the push created new"
+            );
+            assert!(branch_exists(&f.repo, "other2").await);
+        }
+
+        /// Each local refusal, before any network read; a bare `branch.old.merge = old` is
+        /// not tracking (git lists no upstream for it).
+        #[tokio::test]
+        async fn local_refusals_fire_before_the_network_read() {
+            use RemoteRenameRefusal as R;
+            let f = fixture("rr-local").await;
+            let repo = f.repo.as_str();
+            // An exact entry for `old` beside the wildcard: every refusal below runs under
+            // fetch settings the old-name rule would refuse.
+            run(
+                repo,
+                &[
+                    "config",
+                    "--add",
+                    "remote.origin.fetch",
+                    "+refs/heads/old:refs/remotes/origin/old",
+                ],
+            )
+            .await;
+            run(repo, &["branch", "--unset-upstream", "old"]).await;
+            assert_eq!(local_refusal(&f, "new").await, R::NotTracking);
+            run(repo, &["config", "branch.old.remote", "origin"]).await;
+            run(repo, &["config", "branch.old.merge", "old"]).await;
+            assert_eq!(
+                local_refusal(&f, "new").await,
+                R::NotTracking,
+                "a bare merge"
+            );
+            run(repo, &["config", "branch.old.merge", "refs/heads/old"]).await;
+
+            set_branch_keep_local_core(repo, "old", true).await.unwrap();
+            assert_eq!(local_refusal(&f, "new").await, R::KeepLocal);
+            set_branch_keep_local_core(repo, "old", false)
+                .await
+                .unwrap();
+
+            run(repo, &["config", "remote.origin.mirror", "true"]).await;
+            assert_eq!(local_refusal(&f, "new").await, R::Mirror);
+            run(repo, &["config", "--unset", "remote.origin.mirror"]).await;
+
+            let elsewhere = format!("{}/elsewhere.git", f.base);
+            run(repo, &["config", "remote.origin.pushurl", &elsewhere]).await;
+            assert_eq!(local_refusal(&f, "new").await, R::PushUrlDiffers);
+            run(repo, &["config", "--unset-all", "remote.origin.pushurl"]).await;
+
+            run(repo, &["config", "--add", "remote.origin.pushurl", &f.bare]).await;
+            run(repo, &["config", "--add", "remote.origin.pushurl", &f.bare]).await;
+            assert_eq!(
+                local_refusal(&f, "new").await,
+                R::PushUrlDiffers,
+                "two push URLs"
+            );
+            run(repo, &["config", "--unset-all", "remote.origin.pushurl"]).await;
+
+            if super::super::refs_can_alias_strict(repo).await.unwrap() {
+                assert_eq!(local_refusal(&f, "Old").await, R::CaseOnly);
+            } else {
+                eprintln!("SKIP caseOnly real-repo row: this store's refs cannot alias");
+            }
+
+            run(
+                repo,
+                &[
+                    "config",
+                    "--replace-all",
+                    "remote.origin.fetch",
+                    "+refs/heads/*:refs/remotes/origin/*",
+                ],
+            )
+            .await;
+            let check = remote_rename_check(
+                &AppState::default(),
+                repo,
+                "old",
+                Some("new"),
+                "origin",
+                None,
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                check,
+                RemoteRenameCheck::Clear {
+                    old_tip: f.old.clone()
+                }
+            );
+            assert_eq!(
+                remote_rename_check(&AppState::default(), repo, "old", None, "origin", None)
+                    .await
+                    .unwrap(),
+                RemoteRenameCheck::Clear {
+                    old_tip: f.old.clone()
+                },
+                "no new name yet"
+            );
+        }
+
+        /// The refusals the live read decides, each renaming nothing.
+        #[tokio::test]
+        async fn remote_refusals_rename_nothing() {
+            use RemoteRenameRefusal as R;
+            let f = fixture("rr-remote").await;
+            let bare = f.bare.as_str();
+
+            set_url(&f, &format!("{}/missing.git", f.base)).await;
+            let R::Unreachable { detail } = refusal(&f, "new", None).await else {
+                panic!("expected unreachable");
+            };
+            assert!(
+                !detail.is_empty() && !detail.starts_with("fatal:"),
+                "{detail}"
+            );
+            set_url(&f, &f.bare).await;
+
+            run(bare, &["symbolic-ref", "HEAD", "refs/heads/old"]).await;
+            assert_eq!(refusal(&f, "new", None).await, R::RemoteDefault);
+            run(bare, &["symbolic-ref", "HEAD", "refs/heads/main"]).await;
+
+            run(bare, &["update-ref", "-d", "refs/heads/old"]).await;
+            assert_eq!(refusal(&f, "new", None).await, R::RemoteGone);
+            run(bare, &["update-ref", "refs/heads/old", &f.old]).await;
+
+            assert_eq!(refusal(&f, "new", Some(&f.main)).await, R::Moved);
+
+            run(bare, &["update-ref", "refs/heads/new", &f.main]).await;
+            assert_eq!(refusal(&f, "new", None).await, R::NewExists);
+            run(bare, &["update-ref", "refs/heads/new", &f.old]).await;
+            assert_eq!(
+                refusal(&f, "new", None).await,
+                R::NewExists,
+                "at the same commit"
+            );
+            run(bare, &["update-ref", "-d", "refs/heads/new"]).await;
+
+            // pushInsteadOf: the push URL is the same repository, so the check reaches its
+            // read, which the reserved `.invalid` name fails. An empty proxy keeps any
+            // inherited proxy out; the resolver is still asked for the name.
+            set_url(&f, "https://example.invalid/a/b.git").await;
+            run(&f.repo, &["config", "remote.origin.proxy", ""]).await;
+            run(
+                &f.repo,
+                &[
+                    "config",
+                    "url.git@example.invalid:.pushInsteadOf",
+                    "https://example.invalid/",
+                ],
+            )
+            .await;
+            let rewritten = refusal(&f, "new", None).await;
+            assert!(matches!(rewritten, R::Unreachable { .. }), "{rewritten:?}");
+            run(
+                &f.repo,
+                &["config", "--remove-section", "url.git@example.invalid:"],
+            )
+            .await;
+            run(&f.repo, &["config", "--unset", "remote.origin.proxy"]).await;
+            set_url(&f, &f.bare).await;
+
+            let c2 = second_clone(&f).await;
+            commit(&c2, "remote only").await;
+            run(&c2, &["push", "-q", "origin", "old"]).await;
+            assert_eq!(
+                refusal(&f, "new", None).await,
+                R::RemoteAhead,
+                "an unfetched commit"
+            );
+            run(&f.repo, &["fetch", "-q", "origin"]).await;
+            assert_eq!(
+                refusal(&f, "new", None).await,
+                R::RemoteAhead,
+                "a fetched commit"
+            );
+        }
+
+        /// A refused push deletes nothing: the second clone puts `new` at an ANCESTOR of
+        /// the local tip, a fast-forward the create-only lease alone refuses.
+        #[tokio::test]
+        async fn a_refused_push_runs_no_delete() {
+            let f = fixture("rr-push").await;
+            let c2 = second_clone(&f).await;
+            let hook = hook_at(RemoteRenamePhase::BeforePush, move || {
+                let c2 = c2.clone();
+                async move {
+                    run(&c2, &["push", "-q", "origin", "main:refs/heads/new"]).await;
+                }
+            });
+            let outcome = act_hooked(&f, hook).await;
+            assert!(
+                matches!(outcome, RemoteRenameOutcome::PushFailed { .. }),
+                "{outcome:?}"
+            );
+            assert_eq!(remote_tip(&f, "old").await, Some(f.old.clone()));
+            assert_eq!(remote_tip(&f, "new").await, Some(f.main.clone()));
+            assert_eq!(config_get(&f.repo, "branch.new.remote").await, "origin");
+            assert_eq!(
+                config_get(&f.repo, "branch.new.merge").await,
+                "refs/heads/old"
+            );
+
+            // A fetch after the stale-ref cleanup re-creates `origin/new`; the push's
+            // create-only lease still refuses.
+            let g = fixture_beside(&f, "rr-push-fetched").await;
+            let (c3, repo) = (second_clone(&g).await, g.repo.clone());
+            let hook = hook_at(RemoteRenamePhase::BeforePush, move || {
+                let (c3, repo) = (c3.clone(), repo.clone());
+                async move {
+                    run(&c3, &["push", "-q", "origin", "main:refs/heads/new"]).await;
+                    run(&repo, &["fetch", "-q", "origin"]).await;
+                }
+            });
+            let outcome = act_hooked(&g, hook).await;
+            assert!(
+                matches!(
+                    &outcome,
+                    RemoteRenameOutcome::PushFailed {
+                        error: AppError::PushDestinationExists { .. },
+                        ..
+                    }
+                ),
+                "{outcome:?}"
+            );
+            assert_eq!(remote_tip(&g, "old").await, Some(g.old.clone()));
+            assert_eq!(remote_tip(&g, "new").await, Some(g.main.clone()));
+        }
+
+        /// A push remote other than the remote being renamed on refuses the remote step
+        /// before the network read; the branch's own key outranks `remote.pushDefault`.
+        #[tokio::test]
+        async fn a_push_remote_elsewhere_refuses_the_remote_step() {
+            let f = fixture("rr-pushremote").await;
+            let repo = f.repo.as_str();
+            let fork = RemoteRenameRefusal::PushesElsewhere {
+                push_remote: "fork".into(),
+            };
+            run(repo, &["config", "branch.old.pushRemote", "fork"]).await;
+            assert_eq!(local_refusal(&f, "new").await, fork, "pushRemote");
+            run(repo, &["config", "remote.pushDefault", "origin"]).await;
+            assert_eq!(local_refusal(&f, "new").await, fork, "the own key wins");
+            run(repo, &["config", "--unset", "branch.old.pushRemote"]).await;
+            run(repo, &["config", "remote.pushDefault", "fork"]).await;
+            assert_eq!(local_refusal(&f, "new").await, fork, "pushDefault");
+            // A URL value keeps its scheme, host and path, never its userinfo.
+            run(
+                repo,
+                &[
+                    "config",
+                    "remote.pushDefault",
+                    "https://user:token@host/o/r",
+                ],
+            )
+            .await;
+            let url = RemoteRenameRefusal::PushesElsewhere {
+                push_remote: "https://***@host/o/r".into(),
+            };
+            assert_eq!(local_refusal(&f, "new").await, url, "a URL");
+            run(repo, &["config", "remote.pushDefault", "fork"]).await;
+
+            let state = AppState::default();
+            let check = || remote_rename_check(&state, repo, "old", Some("new"), "origin", None);
+            let clear = RemoteRenameCheck::Clear {
+                old_tip: f.old.clone(),
+            };
+            run(repo, &["config", "branch.old.pushRemote", "origin"]).await;
+            assert_eq!(check().await.unwrap(), clear, "the remote itself");
+            run(repo, &["config", "--unset", "branch.old.pushRemote"]).await;
+            run(repo, &["config", "--unset", "remote.pushDefault"]).await;
+            assert_eq!(check().await.unwrap(), clear, "unset");
+
+            // An empty value gives git no push remote; the branch's own empty key still wins.
+            run(repo, &["config", "remote.pushDefault", "fork"]).await;
+            run(repo, &["config", "branch.old.pushRemote", ""]).await;
+            assert_eq!(check().await.unwrap(), clear, "an empty pushRemote");
+            run(repo, &["config", "--unset", "branch.old.pushRemote"]).await;
+            run(repo, &["config", "remote.pushDefault", ""]).await;
+            assert_eq!(check().await.unwrap(), clear, "an empty pushDefault");
+        }
+
+        /// A tracking ref a leftover lock holds at a value containing the old tip is never
+        /// the proof: the live tip is, and it lacks the old tip.
+        #[tokio::test]
+        async fn a_stale_tracking_ref_is_never_the_containment_proof() {
+            let f = fixture("rr-stale-tracking").await;
+            let (repo, main, old) = (f.repo.clone(), f.main.clone(), f.old.clone());
+            let hook = hook_at(RemoteRenamePhase::BeforePush, move || {
+                let (repo, main, old) = (repo.clone(), main.clone(), old.clone());
+                async move {
+                    run(&repo, &["update-ref", "refs/remotes/origin/new", &old]).await;
+                    let lock =
+                        std::path::Path::new(&repo).join(".git/refs/remotes/origin/new.lock");
+                    std::fs::write(lock, "").unwrap();
+                    run(&repo, &["update-ref", "refs/heads/new", &main]).await;
+                }
+            });
+            let outcome = act_hooked(&f, hook).await;
+            assert!(
+                matches!(
+                    outcome,
+                    RemoteRenameOutcome::OldKept {
+                        cause: OldKeptCause::NotInPush,
+                        ..
+                    }
+                ),
+                "{outcome:?}"
+            );
+            assert_eq!(remote_tip(&f, "old").await, Some(f.old.clone()));
+            assert_eq!(remote_tip(&f, "new").await, Some(f.main.clone()));
+        }
+
+        /// The check's ancestry reads the commits as stored: a replace ref or a graft that
+        /// makes the remote's tip look contained still answers `remoteAhead`.
+        #[tokio::test]
+        async fn replace_refs_and_grafts_never_prove_containment() {
+            let f = fixture("rr-graft").await;
+            let c2 = second_clone(&f).await;
+            commit(&c2, "remote only").await;
+            run(&c2, &["push", "-q", "origin", "old"]).await;
+            run(&f.repo, &["fetch", "-q", "origin"]).await;
+            let ahead_tip = remote_tip(&f, "old").await.unwrap();
+            let state = AppState::default();
+            let check = || remote_rename_check(&state, &f.repo, "old", Some("new"), "origin", None);
+            let ahead = RemoteRenameCheck::Refused {
+                refusal: RemoteRenameRefusal::RemoteAhead,
+            };
+            let looks_contained: [&str; 4] = ["merge-base", "--is-ancestor", &ahead_tip, &f.old];
+
+            run(&f.repo, &["replace", "--graft", &f.old, &ahead_tip]).await;
+            assert!(git_ok(&f.repo, &looks_contained).await, "fixture: replaced");
+            assert_eq!(check().await.unwrap(), ahead, "replace ref");
+            run(&f.repo, &["replace", "-d", &f.old]).await;
+
+            let grafts = std::path::Path::new(&f.repo).join(".git/info/grafts");
+            std::fs::create_dir_all(grafts.parent().unwrap()).unwrap();
+            std::fs::write(&grafts, format!("{} {ahead_tip}\n", f.old)).unwrap();
+            // Every git through 2.51 reads info/grafts; its removal is slated for Git 3.0,
+            // where this row has nothing to prove. CI must still run it.
+            let probe = run_git_raw(Some(&f.repo), &looks_contained, TEST_GIT_HANG_GUARD)
+                .await
+                .unwrap();
+            // Exit 1 is a git that ignores the file; any other failure is the fixture's.
+            assert!(matches!(probe.code, 0 | 1), "graft probe: {}", probe.stderr);
+            if probe.code == 0 {
+                assert_eq!(check().await.unwrap(), ahead, "graft file");
+            } else {
+                assert!(
+                    std::env::var_os("CI").is_none(),
+                    "CI's git must honour info/grafts for the graft row"
+                );
+                eprintln!("skipped graft row: this git ignores info/grafts");
+            }
+        }
+
+        /// The proof after the push reads the commits as stored too: a pushed tip that only
+        /// a replace ref makes contain the old tip keeps the old branch.
+        #[tokio::test]
+        async fn a_replace_ref_never_proves_the_push_contains_the_old_tip() {
+            let f = fixture("rr-graft-proof").await;
+            let (repo, main, old) = (f.repo.clone(), f.main.clone(), f.old.clone());
+            let side = Arc::new(std::sync::Mutex::new(String::new()));
+            let hook = hook_at(RemoteRenamePhase::BeforePush, {
+                let side = side.clone();
+                move || {
+                    let (repo, main, old, side) =
+                        (repo.clone(), main.clone(), old.clone(), side.clone());
+                    async move {
+                        let tree = format!("{main}^{{tree}}");
+                        let tip = run(&repo, &["commit-tree", "-p", &main, "-m", "side", &tree])
+                            .await
+                            .trim()
+                            .to_string();
+                        run(&repo, &["replace", "--graft", &tip, &main, &old]).await;
+                        let contained = ["merge-base", "--is-ancestor", &old, &tip];
+                        assert!(git_ok(&repo, &contained).await, "fixture: replaced");
+                        run(&repo, &["update-ref", "refs/heads/new", &tip]).await;
+                        *side.lock().unwrap() = tip;
+                    }
+                }
+            });
+            let outcome = act_hooked(&f, hook).await;
+            assert!(
+                matches!(
+                    outcome,
+                    RemoteRenameOutcome::OldKept {
+                        cause: OldKeptCause::NotInPush,
+                        ..
+                    }
+                ),
+                "{outcome:?}"
+            );
+            assert_eq!(remote_tip(&f, "old").await, Some(f.old.clone()));
+            let side = side.lock().unwrap().clone();
+            assert_eq!(remote_tip(&f, "new").await, Some(side));
+        }
+
+        /// `refs/remotes/origin/old` made a symbolic ref to `keep`, which `keep_symbolic`
+        /// creates at the old tip; git's own tracking update after a delete would follow it.
+        async fn keep_symbolic(f: &Fixture) {
+            run(&f.repo, &["branch", "keep", &f.old]).await;
+            run(&f.repo, &["update-ref", "-d", "refs/remotes/origin/old"]).await;
+            run(
+                &f.repo,
+                &["symbolic-ref", "refs/remotes/origin/old", "refs/heads/keep"],
+            )
+            .await;
+        }
+
+        /// The rename's delete of the old name removes a symbolic tracking ref first, so
+        /// the local branch it names survives.
+        #[tokio::test]
+        async fn a_symbolic_tracking_ref_never_costs_the_rename_a_branch() {
+            let f = fixture("rr-symbolic").await;
+            keep_symbolic(&f).await;
+            let outcome = act(&f, "new", None).await;
+            assert!(
+                matches!(outcome, RemoteRenameOutcome::Renamed { .. }),
+                "{outcome:?}"
+            );
+            assert_eq!(
+                full_ref_tip(&f.repo, "refs/heads/keep").await,
+                Some(f.old.clone())
+            );
+            assert!(!git_ok(&f.repo, &["symbolic-ref", "-q", "refs/remotes/origin/old"]).await);
+            assert_eq!(remote_tip(&f, "old").await, None);
+        }
+
+        /// The plain remote delete: a symbolic tracking ref it can't remove refuses before
+        /// the push; removed, the branch it named survives; and a read of it that fails
+        /// never fails a delete.
+        #[tokio::test]
+        async fn a_symbolic_tracking_ref_never_costs_a_remote_delete_a_branch() {
+            use crate::git::runner::GIT_SPAWN_LOG;
+            let f = fixture("rr-symbolic-delete").await;
+            keep_symbolic(&f).await;
+            let state = AppState::default();
+            let delete = || {
+                super::super::git_delete_remote_branch_core(
+                    &state,
+                    f.repo.clone(),
+                    "origin".into(),
+                    "old".into(),
+                )
+            };
+            let lock = std::path::Path::new(&f.repo).join(".git/refs/remotes/origin/old.lock");
+            std::fs::write(&lock, "").unwrap();
+            let refused = delete().await;
+            assert!(matches!(refused, Err(AppError::Git { .. })), "{refused:?}");
+            assert_eq!(remote_tip(&f, "old").await, Some(f.old.clone()));
+            std::fs::remove_file(&lock).unwrap();
+
+            delete().await.unwrap();
+            assert_eq!(remote_tip(&f, "old").await, None);
+            assert_eq!(
+                full_ref_tip(&f.repo, "refs/heads/keep").await,
+                Some(f.old.clone())
+            );
+
+            run(&f.repo, &["push", "-q", "origin", "keep:refs/heads/old"]).await;
+            let away = format!("{}-away", f.repo);
+            let steps = Arc::new(AtomicUsize::new(0));
+            let log = {
+                let (repo, away, steps) = (f.repo.clone(), away.clone(), steps.clone());
+                Arc::new(move |args: &[&str]| match steps.load(Ordering::SeqCst) {
+                    0 if args.starts_with(&["symbolic-ref", "-q"]) => {
+                        super::move_dir(&repo, &away);
+                        steps.store(1, Ordering::SeqCst);
+                    }
+                    1 => {
+                        super::move_dir(&away, &repo);
+                        steps.store(2, Ordering::SeqCst);
+                    }
+                    _ => {}
+                })
+            };
+            let deleted = GIT_SPAWN_LOG.scope(log, delete()).await;
+            assert_eq!(steps.load(Ordering::SeqCst), 2, "fixture: {deleted:?}");
+            deleted.unwrap();
+            assert_eq!(remote_tip(&f, "old").await, None);
+        }
+
+        /// A remote delete of `HEAD`, plain or the rename's leased one, refuses before it
+        /// reads, drops or pushes anything, so the clone-made `origin/HEAD` symref survives.
+        #[tokio::test]
+        async fn a_remote_delete_of_head_refuses_and_keeps_the_default_pointer() {
+            use super::super::{delete_remote_branch_leased, RemoteDeleteLeased};
+            use crate::git::runner::GIT_SPAWN_LOG;
+            const REFUSAL: &str = "HEAD is the remote's default-branch pointer, not a branch";
+            let f = fixture("rr-delete-head").await;
+            run(&f.repo, &["fetch", "-q", "origin"]).await;
+            run(
+                &f.repo,
+                &[
+                    "symbolic-ref",
+                    "refs/remotes/origin/HEAD",
+                    "refs/remotes/origin/main",
+                ],
+            )
+            .await;
+            let state = AppState::default();
+            let spawned = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+            let log = {
+                let spawned = spawned.clone();
+                Arc::new(move |args: &[&str]| spawned.lock().unwrap().push(args.join(" ")))
+            };
+            let plain = GIT_SPAWN_LOG
+                .scope(
+                    log.clone(),
+                    super::super::git_delete_remote_branch_core(
+                        &state,
+                        f.repo.clone(),
+                        "origin".into(),
+                        "HEAD".into(),
+                    ),
+                )
+                .await;
+            assert!(
+                matches!(&plain, Err(AppError::InvalidArgument(m)) if m == REFUSAL),
+                "{plain:?}"
+            );
+            let leased = GIT_SPAWN_LOG
+                .scope(
+                    log,
+                    delete_remote_branch_leased(&state, &f.repo, "origin", "HEAD", &f.main),
+                )
+                .await;
+            assert!(matches!(
+                &leased,
+                RemoteDeleteLeased::Failed(AppError::InvalidArgument(m)) if m == REFUSAL
+            ));
+            let spawned = spawned.lock().unwrap().clone();
+            assert!(spawned.is_empty(), "nothing read or pushed: {spawned:?}");
+            let head = run_git_raw(
+                Some(&f.repo),
+                &["symbolic-ref", "refs/remotes/origin/HEAD"],
+                TEST_GIT_HANG_GUARD,
+            )
+            .await
+            .unwrap();
+            assert_eq!(head.stdout_lossy().trim(), "refs/remotes/origin/main");
+            assert_eq!(remote_tip(&f, "main").await, Some(f.main.clone()));
+        }
+
+        async fn delete_at(f: &Fixture, tip: &str) -> crate::error::AppResult<()> {
+            super::super::delete_remote_branch_at_tip(
+                &AppState::default(),
+                &f.repo,
+                "origin",
+                "old",
+                Some(tip),
+            )
+            .await
+        }
+
+        /// The leased delete at the row's tip deletes; at a stale tip with the branch
+        /// already gone it is done and drops the tracking ref.
+        #[tokio::test]
+        async fn a_leased_remote_delete_deletes_at_its_tip_and_settles_a_gone_branch() {
+            let f = fixture("rr-lease-delete").await;
+            let g = fixture_beside(&f, "rr-lease-gone").await;
+            assert_ne!(f.main, f.old);
+            delete_at(&f, &f.old).await.unwrap();
+            assert_eq!(remote_tip(&f, "old").await, None);
+            assert_eq!(full_ref_tip(&f.repo, "refs/remotes/origin/old").await, None);
+
+            run(&g.bare, &["update-ref", "-d", "refs/heads/old"]).await;
+            delete_at(&g, &g.main).await.unwrap();
+            assert_eq!(full_ref_tip(&g.repo, "refs/remotes/origin/old").await, None);
+        }
+
+        /// A remote branch pushed to since the row's tip refuses the leased delete with S2:
+        /// nothing deleted there, the tracking ref untouched here.
+        #[tokio::test]
+        async fn a_leased_remote_delete_keeps_a_moved_branch() {
+            let f = fixture("rr-lease-moved").await;
+            let c2 = second_clone(&f).await;
+            run(&c2, &["commit", "-q", "--allow-empty", "-m", "moved"]).await;
+            run(&c2, &["push", "-q", "origin", "old"]).await;
+            let moved = full_ref_tip(&c2, "refs/heads/old").await;
+            assert_ne!(moved, Some(f.old.clone()));
+
+            let err = delete_at(&f, &f.old).await.unwrap_err();
+            assert!(
+                matches!(&err, AppError::Command(m) if m == "origin/old isn't at the commit this delete was confirmed for, so it wasn't deleted. Fetch, then check it before you delete it."),
+                "{err:?}"
+            );
+            assert_eq!(remote_tip(&f, "old").await, moved);
+            assert_eq!(
+                full_ref_tip(&f.repo, "refs/remotes/origin/old").await,
+                Some(f.old.clone())
+            );
+        }
+
+        /// A remote that refuses the delete answers the leased delete with the plain
+        /// delete's own error.
+        #[tokio::test]
+        async fn a_leased_remote_delete_keeps_the_plain_deletes_rejection() {
+            let f = fixture("rr-lease-rejected").await;
+            run(&f.bare, &["config", "receive.denyDeletes", "true"]).await;
+            let plain = super::super::git_delete_remote_branch_core(
+                &AppState::default(),
+                f.repo.clone(),
+                "origin".into(),
+                "old".into(),
+            )
+            .await
+            .unwrap_err();
+            let leased = delete_at(&f, &f.old).await.unwrap_err();
+            assert!(matches!(&plain, AppError::Git { .. }), "{plain:?}");
+            assert_eq!(format!("{leased:?}"), format!("{plain:?}"));
+            assert_eq!(remote_tip(&f, "old").await, Some(f.old.clone()));
+            assert!(matches!(
+                delete_at(&f, "abc").await,
+                Err(AppError::InvalidArgument(_))
+            ));
+        }
+
+        /// Every argv `delete_at` spawns, with its result.
+        async fn delete_at_logged(f: &Fixture) -> (crate::error::AppResult<()>, Vec<String>) {
+            use crate::git::runner::GIT_SPAWN_LOG;
+            let spawned = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+            let log = {
+                let spawned = spawned.clone();
+                Arc::new(move |args: &[&str]| spawned.lock().unwrap().push(args.join(" ")))
+            };
+            let result = GIT_SPAWN_LOG.scope(log, delete_at(f, &f.old)).await;
+            let spawned = spawned.lock().unwrap().clone();
+            (result, spawned)
+        }
+
+        /// A leased delete under split push URLs refuses with S3 and leaves the push
+        /// repository, the fetch repository and the tracking ref as they were, with no
+        /// push, network read or ref update run.
+        async fn assert_split_push_refused(f: &Fixture, push: &str, row: &str) {
+            const S3: &str = "origin pushes to a different address than it fetches from, so GitDesktop can't check old before deleting it. Nothing was deleted.";
+            let fetched = remote_refs(f).await;
+            let (result, spawned) = delete_at_logged(f).await;
+            assert!(
+                matches!(&result, Err(AppError::Command(m)) if m == S3),
+                "{row}: {result:?}"
+            );
+            assert_eq!(
+                full_ref_tip(push, "refs/heads/old").await,
+                Some(f.old.clone()),
+                "{row}"
+            );
+            assert_eq!(remote_refs(f).await, fetched, "{row}");
+            assert_eq!(
+                full_ref_tip(&f.repo, "refs/remotes/origin/old").await,
+                Some(f.old.clone()),
+                "{row}"
+            );
+            assert!(
+                !spawned
+                    .iter()
+                    .any(|argv| ["push", "ls-remote", "update-ref"]
+                        .iter()
+                        .any(|verb| argv.split(' ').next() == Some(*verb))),
+                "{row}: {spawned:?}"
+            );
+        }
+
+        /// A fixture beside `push.git`, a bare clone of its remote that holds `old` at the
+        /// leased tip, so a delete that went ahead under a split push URL would land there.
+        async fn split_push_fixture(tag: &str) -> (Fixture, String) {
+            let f = fixture(tag).await;
+            let push = format!("{}/push.git", f.base);
+            run(&f.base, &["clone", "-q", "--bare", &f.bare, &push]).await;
+            assert_eq!(
+                full_ref_tip(&push, "refs/heads/old").await,
+                Some(f.old.clone())
+            );
+            (f, push)
+        }
+
+        /// One push URL naming another repository refuses the leased delete.
+        #[tokio::test]
+        async fn a_split_push_url_refuses_the_leased_remote_delete() {
+            let (f, push) = split_push_fixture("rr-delete-split-push").await;
+            run(&f.repo, &["config", "remote.origin.pushurl", &push]).await;
+            assert_split_push_refused(&f, &push, "one push URL elsewhere").await;
+        }
+
+        /// The same-repository read compares the addresses git prints, edge whitespace and
+        /// a newline or CR ending included, so no address folds onto the fetch URL.
+        #[tokio::test]
+        async fn the_same_repository_read_keeps_gits_bytes() {
+            let f = fixture("rr-push-bytes").await;
+            let bare = f.bare.as_str();
+            let spaced = format!("{bare} ");
+            let spaced = spaced.as_str();
+            let ended = format!("{bare}\n");
+            let ended = ended.as_str();
+            let carriage = format!("{bare}\r");
+            let carriage = carriage.as_str();
+            let rows: [(&str, &str, &[&str], bool); 7] = [
+                ("push URL ends in a space", bare, &[spaced], false),
+                ("fetch URL ends in a space, no push URL", spaced, &[], true),
+                (
+                    "fetch URL ends in a space, a clean push URL",
+                    spaced,
+                    &[bare],
+                    false,
+                ),
+                (
+                    "a blank push URL beside the fetch URL",
+                    bare,
+                    &[" ", bare],
+                    false,
+                ),
+                ("push URL ends in a newline", bare, &[ended], false),
+                (
+                    "fetch URL ends in a newline, no push URL",
+                    ended,
+                    &[],
+                    false,
+                ),
+                ("push URL ends in a CR", bare, &[carriage], false),
+            ];
+            let mut wrong = Vec::new();
+            for (row, url, push_urls, want) in rows {
+                run(&f.repo, &["config", "remote.origin.url", url]).await;
+                git_ok(&f.repo, &["config", "--unset-all", "remote.origin.pushurl"]).await;
+                for &push_url in push_urls {
+                    let args = ["config", "--add", "remote.origin.pushurl", push_url];
+                    run(&f.repo, &args).await;
+                }
+                let reached = super::super::push_reaches_fetch_repository(&f.repo, "origin")
+                    .await
+                    .unwrap();
+                if reached != want {
+                    wrong.push(row);
+                }
+            }
+            assert!(wrong.is_empty(), "wrong answers: {wrong:?}");
+        }
+
+        /// A push URL that differs from the fetch URL only by a trailing space refuses the
+        /// leased delete and the rename check alike.
+        #[tokio::test]
+        async fn a_whitespace_edged_push_url_refuses_the_delete_and_the_rename() {
+            let f = fixture("rr-push-space").await;
+            let spaced = format!("{} ", f.bare);
+            run(&f.repo, &["config", "remote.origin.pushurl", &spaced]).await;
+            assert_split_push_refused(&f, &f.bare, "push URL with a trailing space").await;
+            assert_eq!(
+                local_refusal(&f, "new").await,
+                RemoteRenameRefusal::PushUrlDiffers
+            );
+        }
+
+        /// Two push URLs refuse the leased delete, even with the branch at the leased tip
+        /// in both.
+        #[tokio::test]
+        async fn two_push_urls_refuse_the_leased_remote_delete() {
+            let (f, push) = split_push_fixture("rr-delete-two-push").await;
+            run(
+                &f.repo,
+                &["config", "--add", "remote.origin.pushurl", &f.bare],
+            )
+            .await;
+            run(
+                &f.repo,
+                &["config", "--add", "remote.origin.pushurl", &push],
+            )
+            .await;
+            assert_split_push_refused(&f, &push, "two push URLs").await;
+            assert_eq!(remote_tip(&f, "old").await, Some(f.old.clone()));
+        }
+
+        /// With no push URL, git pushes to every `url` entry and fetches from the first, so
+        /// two of them refuse the leased delete.
+        #[tokio::test]
+        async fn two_remote_urls_refuse_the_leased_remote_delete() {
+            let (f, push) = split_push_fixture("rr-delete-two-urls").await;
+            run(&f.repo, &["config", "--add", "remote.origin.url", &push]).await;
+            let listed = run(&f.repo, &["remote", "get-url", "--push", "--all", "origin"]).await;
+            assert_eq!(listed.lines().count(), 2, "fixture: {listed}");
+            assert_split_push_refused(&f, &push, "two urls").await;
+            assert_eq!(remote_tip(&f, "old").await, Some(f.old.clone()));
+        }
+
+        /// One push URL equal to the fetch URL keeps the leased delete.
+        #[tokio::test]
+        async fn a_push_url_at_the_fetch_url_keeps_the_leased_remote_delete() {
+            let (f, _push) = split_push_fixture("rr-delete-same-push").await;
+            run(&f.repo, &["config", "remote.origin.pushurl", &f.bare]).await;
+            delete_at(&f, &f.old).await.unwrap();
+            assert_eq!(remote_tip(&f, "old").await, None);
+        }
+
+        /// The fetch-settings refusal for `name` on `origin`.
+        fn unconfirmed(name: &str) -> String {
+            format!(
+                "GitDesktop can't confirm from this clone's fetch settings that origin/{name} came from {name} on origin, so it can't check {name} before deleting it. Nothing was deleted."
+            )
+        }
+
+        /// Replaces `remote.<remote>.fetch` with `entries`, in order.
+        async fn set_fetch(repo: &str, remote: &str, entries: &[&str]) {
+            let key = format!("remote.{remote}.fetch");
+            git_ok(repo, &["config", "--unset-all", &key]).await;
+            for entry in entries {
+                run(repo, &["config", "--add", &key, entry]).await;
+            }
+        }
+
+        /// A leased delete of `old` that the fetch settings refuse: the sentence, the
+        /// server and the tracking ref as they were, and no push, network read or ref
+        /// update run.
+        async fn assert_fetch_settings_refused(f: &Fixture, row: &str) {
+            let before = remote_refs(f).await;
+            let tracking = full_ref_tip(&f.repo, "refs/remotes/origin/old").await;
+            let (result, spawned) = delete_at_logged(f).await;
+            assert!(
+                matches!(&result, Err(AppError::Command(m)) if *m == unconfirmed("old")),
+                "{row}: {result:?}"
+            );
+            assert_eq!(remote_refs(f).await, before, "{row}");
+            assert_eq!(
+                full_ref_tip(&f.repo, "refs/remotes/origin/old").await,
+                tracking,
+                "{row}"
+            );
+            assert!(
+                !spawned
+                    .iter()
+                    .any(|argv| ["push", "ls-remote", "update-ref"]
+                        .iter()
+                        .any(|verb| argv.split(' ').next() == Some(*verb))),
+                "{row}: {spawned:?}"
+            );
+        }
+
+        /// Each fetch-entry shape, listing and alias answer against the row
+        /// `origin/topic` (or the row a case names): `want` is the verdict with names
+        /// compared by bytes, then ignoring case.
+        #[test]
+        fn the_tracking_ref_rule_reads_each_entry_shape() {
+            const STD: &str = "+refs/heads/*:refs/remotes/origin/*";
+            const T: &str = "refs/remotes/origin/topic";
+            const BR: &str = "refs/heads/topic";
+            const PULL: &str = "+refs/pull/*/head:refs/remotes/origin/pr/*";
+            const RELEASE: &str = "+refs/heads/release/*:refs/remotes/origin/*";
+            const PR1: (&str, &str) = ("refs/remotes/origin/pr/1", "refs/heads/pr/1");
+            // A row's label, entries, (`tracking_ref`, `branch_ref`) and verdicts.
+            type At = (&'static str, &'static str);
+            type OwnRow = (&'static str, String, At, [bool; 2]);
+            type OtherRow = (&'static str, &'static str, &'static str, At, [bool; 2]);
+            let std_plus = |entry: &str| format!("{STD}\n{entry}");
+            let own_rows: Vec<OwnRow> = vec![
+                ("1", STD.into(), (T, BR), [true, true]),
+                (
+                    "2",
+                    "refs/heads/*:refs/remotes/origin/*".into(),
+                    (T, BR),
+                    [true, true],
+                ),
+                (
+                    "3 +",
+                    "+refs/heads/topic:refs/remotes/origin/topic".into(),
+                    (T, BR),
+                    [true, true],
+                ),
+                (
+                    "3",
+                    "refs/heads/topic:refs/remotes/origin/topic".into(),
+                    (T, BR),
+                    [true, true],
+                ),
+                (
+                    "4",
+                    "+refs/heads/topic:remotes/origin/topic".into(),
+                    (T, BR),
+                    [true, true],
+                ),
+                (
+                    "5",
+                    std_plus("+refs/heads/topic:refs/remotes/origin/topic"),
+                    (T, BR),
+                    [true, true],
+                ),
+                ("6 ^", std_plus("^refs/heads/topic"), (T, BR), [true, true]),
+                (
+                    "6 ^+",
+                    std_plus("^+refs/heads/topic"),
+                    (T, BR),
+                    [true, true],
+                ),
+                (
+                    "6 single",
+                    "+refs/heads/topic:refs/remotes/origin/topic\n^refs/heads/main".into(),
+                    (T, BR),
+                    [true, true],
+                ),
+                ("7 topic", std_plus(PULL), (T, BR), [true, true]),
+                ("7 pr/1", std_plus(PULL), PR1, [false, false]),
+                ("8", PULL.into(), PR1, [false, false]),
+                ("9", RELEASE.into(), (T, BR), [false, false]),
+                (
+                    "10",
+                    ["+refs/heads/main:refs/remotes/origin/main", RELEASE].join("\n"),
+                    (T, BR),
+                    [false, false],
+                ),
+                (
+                    "11",
+                    "+refs/heads/main:refs/remotes/origin/topic".into(),
+                    (T, BR),
+                    [false, false],
+                ),
+                (
+                    "12",
+                    ":refs/remotes/origin/topic".into(),
+                    (T, BR),
+                    [false, false],
+                ),
+                (
+                    "13 heads/",
+                    "heads/topic:refs/remotes/origin/topic".into(),
+                    (T, BR),
+                    [false, false],
+                ),
+                (
+                    "13 bare",
+                    "topic:refs/remotes/origin/topic".into(),
+                    (T, BR),
+                    [false, false],
+                ),
+                (
+                    "14",
+                    "++refs/heads/topic:refs/remotes/origin/topic".into(),
+                    (T, BR),
+                    [false, false],
+                ),
+                (
+                    "15 topic",
+                    "+refs/heads/t*c:refs/remotes/origin/*".into(),
+                    (T, BR),
+                    [false, false],
+                ),
+                (
+                    "15 opi",
+                    "+refs/heads/t*c:refs/remotes/origin/*".into(),
+                    ("refs/remotes/origin/opi", "refs/heads/opi"),
+                    [false, false],
+                ),
+                (
+                    "16 pre-topic-suf",
+                    "+refs/heads/*:refs/remotes/origin/pre-*-suf".into(),
+                    (
+                        "refs/remotes/origin/pre-topic-suf",
+                        "refs/heads/pre-topic-suf",
+                    ),
+                    [false, false],
+                ),
+                (
+                    "16 topic",
+                    "+refs/heads/*:refs/remotes/origin/pre-*-suf".into(),
+                    (T, BR),
+                    [false, false],
+                ),
+                (
+                    "17",
+                    "+refs/heads/top*ic:refs/remotes/origin/top*ic".into(),
+                    (T, BR),
+                    [true, true],
+                ),
+                (
+                    "18",
+                    "+refs/heads/*:refs/remotes/origin/mapped/*".into(),
+                    (T, BR),
+                    [false, false],
+                ),
+                (
+                    "19",
+                    "+refs/heads/*:remotes/origin/*".into(),
+                    (T, BR),
+                    [false, false],
+                ),
+                (
+                    "20",
+                    "+refs/heads/topic:origin/topic".into(),
+                    (T, BR),
+                    [false, false],
+                ),
+                (
+                    "21 no colon",
+                    "+refs/heads/topic".into(),
+                    (T, BR),
+                    [false, false],
+                ),
+                (
+                    "21 empty destination",
+                    "+refs/heads/topic:".into(),
+                    (T, BR),
+                    [false, false],
+                ),
+                (
+                    "22 no colon",
+                    std_plus("+refs/heads/topic"),
+                    (T, BR),
+                    [true, true],
+                ),
+                (
+                    "22 empty destination",
+                    std_plus("refs/heads/other:"),
+                    (T, BR),
+                    [true, true],
+                ),
+                ("23 unset", String::new(), (T, BR), [false, false]),
+                ("23 empty value", "\n".into(), (T, BR), [false, false]),
+                (
+                    "23 negative only",
+                    "^refs/heads/topic".into(),
+                    (T, BR),
+                    [false, false],
+                ),
+                (
+                    "24",
+                    std_plus("+refs/heads/release/topic:refs/remotes/origin/topic"),
+                    (T, BR),
+                    [false, false],
+                ),
+                (
+                    "25 star source only",
+                    std_plus("+refs/heads/*:refs/remotes/origin/x"),
+                    (T, BR),
+                    [false, false],
+                ),
+                (
+                    "25 star destination only",
+                    std_plus("+refs/heads/topic:refs/remotes/origin/*"),
+                    (T, BR),
+                    [false, false],
+                ),
+                (
+                    "25 two stars",
+                    std_plus("+refs/heads/*/*:refs/remotes/origin/*/*"),
+                    (T, BR),
+                    [false, false],
+                ),
+                (
+                    "26 source case",
+                    "+refs/heads/Topic:refs/remotes/origin/topic".into(),
+                    (T, BR),
+                    [false, false],
+                ),
+                (
+                    "26 fork layout",
+                    "+refs/heads/*:refs/remotes/fork/*".into(),
+                    (T, BR),
+                    [false, false],
+                ),
+                (
+                    "27 standard",
+                    STD.into(),
+                    ("refs/remotes/origin/feat/x", "refs/heads/feat/x"),
+                    [true, true],
+                ),
+                (
+                    "27 feat/*",
+                    "+refs/heads/feat/*:refs/remotes/origin/feat/*".into(),
+                    ("refs/remotes/origin/feat/x", "refs/heads/feat/x"),
+                    [true, true],
+                ),
+                (
+                    "27 into feat/",
+                    "+refs/heads/*:refs/remotes/origin/feat/*".into(),
+                    ("refs/remotes/origin/feat/x", "refs/heads/feat/x"),
+                    [false, false],
+                ),
+                (
+                    "28a",
+                    "+refs/heads/*:refs/remotes/Origin/*".into(),
+                    (T, BR),
+                    [false, true],
+                ),
+                (
+                    "28b",
+                    std_plus("+refs/heads/other:refs/remotes/Origin/topic"),
+                    (T, BR),
+                    [true, false],
+                ),
+                (
+                    "28c",
+                    std_plus("+refs/heads/other:remotes/Origin/topic"),
+                    (T, BR),
+                    [true, false],
+                ),
+                (
+                    "28d",
+                    std_plus("+refs/heads/other:refs/remotes/origin/É/z"),
+                    ("refs/remotes/origin/é/z", "refs/heads/é/z"),
+                    [true, false],
+                ),
+                ("36", std_plus("+*:*"), (T, BR), [false, false]),
+                ("37", "+refs/*:refs/*".into(), (T, BR), [false, false]),
+                (
+                    "39a",
+                    "+refs/heads/*:Refs/remotes/origin/*".into(),
+                    (T, BR),
+                    [false, false],
+                ),
+            ];
+            let other_rows: Vec<OtherRow> = vec![
+                (
+                    "29",
+                    STD,
+                    "+refs/heads/*:refs/remotes/second/*",
+                    (T, BR),
+                    [true, true],
+                ),
+                ("30", STD, STD, (T, BR), [false, false]),
+                (
+                    "31 x",
+                    STD,
+                    "+refs/heads/x:refs/remotes/origin/topic",
+                    (T, BR),
+                    [false, false],
+                ),
+                (
+                    "31 topic",
+                    STD,
+                    "+refs/heads/topic:refs/remotes/origin/topic",
+                    (T, BR),
+                    [false, false],
+                ),
+                (
+                    "31 remotes/",
+                    STD,
+                    "+refs/heads/x:remotes/origin/topic",
+                    (T, BR),
+                    [false, false],
+                ),
+                (
+                    "32 negative",
+                    STD,
+                    "^refs/heads/topic",
+                    (T, BR),
+                    [true, true],
+                ),
+                (
+                    "32 no colon",
+                    STD,
+                    "+refs/heads/topic",
+                    (T, BR),
+                    [true, true],
+                ),
+                ("32 empty", STD, "", (T, BR), [true, true]),
+                (
+                    "33",
+                    STD,
+                    "+refs/heads/*:refs/remotes/second/x",
+                    (T, BR),
+                    [false, false],
+                ),
+                ("34 none own", "", STD, (T, BR), [false, false]),
+                (
+                    "34 origin/x",
+                    STD,
+                    "+refs/heads/*:refs/remotes/origin/x/*",
+                    ("refs/remotes/origin/x/topic", "refs/heads/x/topic"),
+                    [false, false],
+                ),
+                (
+                    "35",
+                    STD,
+                    "+refs/heads/*:refs/remotes/Origin/*",
+                    (T, BR),
+                    [true, false],
+                ),
+                ("38", STD, "+r*:r*", (T, BR), [false, false]),
+                (
+                    "39b",
+                    STD,
+                    "+refs/heads/*:Refs/remotes/origin/*",
+                    (T, BR),
+                    [true, true],
+                ),
+            ];
+            let rows = own_rows
+                .iter()
+                .map(|(row, own, at, want)| (*row, own.as_str(), "", *at, *want))
+                .chain(other_rows.iter().copied());
+            let mut wrong = Vec::new();
+            for (row, own, others, (tracking_ref, branch_ref), want) in rows {
+                for (alias, want) in [false, true].into_iter().zip(want) {
+                    let got = super::super::tracking_ref_only_from_branch(
+                        own,
+                        others,
+                        tracking_ref,
+                        branch_ref,
+                        alias,
+                    );
+                    if got != want {
+                        wrong.push(format!("{row} (alias {alias})"));
+                    }
+                }
+            }
+            assert!(wrong.is_empty(), "wrong answers: {wrong:?}");
+        }
+
+        /// A row a prefix-stripping remap writes refuses the leased delete before anything
+        /// is pushed, though the remote holds a same-named `old` at the same commit.
+        #[tokio::test]
+        async fn a_remapped_row_refuses_the_leased_remote_delete() {
+            let f = fixture("rr-delete-remapped").await;
+            run(&f.bare, &["update-ref", "refs/heads/release/old", &f.old]).await;
+            let entries = [
+                "+refs/heads/main:refs/remotes/origin/main",
+                "+refs/heads/release/*:refs/remotes/origin/*",
+            ];
+            set_fetch(&f.repo, "origin", &entries).await;
+            assert_fetch_settings_refused(&f, "release/* remap").await;
+            assert_eq!(remote_tip(&f, "old").await, Some(f.old.clone()));
+            assert_eq!(remote_tip(&f, "release/old").await, Some(f.old.clone()));
+        }
+
+        /// A plain single-branch entry keeps the delete; beside the standard entry, a
+        /// pull-request mapping refuses its own rows only.
+        #[tokio::test]
+        async fn single_branch_and_standard_rows_keep_the_leased_remote_delete() {
+            let f = fixture("rr-delete-single").await;
+            set_fetch(
+                &f.repo,
+                "origin",
+                &["+refs/heads/old:refs/remotes/origin/old"],
+            )
+            .await;
+            delete_at(&f, &f.old).await.unwrap();
+            assert_eq!(remote_tip(&f, "old").await, None);
+
+            let g = fixture_beside(&f, "rr-delete-pull").await;
+            let entries = [
+                "+refs/heads/*:refs/remotes/origin/*",
+                "+refs/pull/*/head:refs/remotes/origin/pr/*",
+            ];
+            set_fetch(&g.repo, "origin", &entries).await;
+            run(&g.bare, &["update-ref", "refs/pull/1/head", &g.main]).await;
+            run(
+                &g.repo,
+                &["update-ref", "refs/remotes/origin/pr/1", &g.main],
+            )
+            .await;
+            let before = remote_refs(&g).await;
+            let err = super::super::delete_remote_branch_at_tip(
+                &AppState::default(),
+                &g.repo,
+                "origin",
+                "pr/1",
+                Some(&g.main),
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(&err, AppError::Command(m) if *m == unconfirmed("pr/1")),
+                "{err:?}"
+            );
+            assert_eq!(remote_refs(&g).await, before);
+            assert_eq!(
+                full_ref_tip(&g.repo, "refs/remotes/origin/pr/1").await,
+                Some(g.main.clone())
+            );
+            delete_at(&g, &g.old).await.unwrap();
+            assert_eq!(remote_tip(&g, "old").await, None);
+        }
+
+        /// The delete's own settings read failing stops it with that read's error, after
+        /// both URL reads and with nothing spawned, dropped or pushed after it.
+        #[tokio::test]
+        async fn a_failed_fetch_settings_read_stops_the_leased_remote_delete() {
+            use crate::git::runner::GIT_SPAWN_LOG;
+            let f = fixture("rr-delete-unread-fetch").await;
+            let away = format!("{}-away", f.repo);
+            let spawned = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+            let listings = Arc::new(AtomicUsize::new(0));
+            let log = {
+                let (repo, away) = (f.repo.clone(), away.clone());
+                let (spawned, listings) = (spawned.clone(), listings.clone());
+                Arc::new(move |args: &[&str]| {
+                    spawned.lock().unwrap().push(args.join(" "));
+                    if args == ["config", "-z", "--list"]
+                        && listings.fetch_add(1, Ordering::SeqCst) == 1
+                    {
+                        super::move_dir(&repo, &away);
+                    }
+                })
+            };
+            let deleted = GIT_SPAWN_LOG.scope(log, delete_at(&f, &f.old)).await;
+            let moved = listings.load(Ordering::SeqCst) >= 2;
+            if moved {
+                super::move_dir(&away, &f.repo);
+            }
+            let spawned = spawned.lock().unwrap().clone();
+            assert!(moved, "fixture: {deleted:?} {spawned:?}");
+            assert!(
+                matches!(&deleted, Err(e) if !matches!(e, AppError::Command(_))),
+                "{deleted:?}"
+            );
+            let url_reads = spawned
+                .iter()
+                .filter(|argv| argv.starts_with("remote get-url"))
+                .count();
+            assert_eq!(url_reads, 2, "{spawned:?}");
+            let second_listing = spawned
+                .iter()
+                .enumerate()
+                .filter(|(_, argv)| *argv == "config -z --list")
+                .nth(1)
+                .map(|(at, _)| at);
+            assert_eq!(second_listing, Some(spawned.len() - 1), "{spawned:?}");
+            assert_eq!(remote_tip(&f, "old").await, Some(f.old.clone()));
+            assert_eq!(
+                full_ref_tip(&f.repo, "refs/remotes/origin/old").await,
+                Some(f.old.clone())
+            );
+        }
+
+        /// The fetch entries of T4.5 and T4.7: no entry ties `origin/old` to `old`, and
+        /// `other` writes it.
+        async fn remap_old_row_to_other(f: &Fixture) {
+            let entries = [
+                "+refs/heads/*:refs/remotes/origin/mapped/*",
+                "+refs/heads/other:refs/remotes/origin/old",
+            ];
+            set_fetch(&f.repo, "origin", &entries).await;
+            run(&f.bare, &["update-ref", "refs/heads/other", &f.main]).await;
+            run(
+                &f.repo,
+                &["update-ref", "refs/remotes/origin/mapped/old", &f.old],
+            )
+            .await;
+            run(&f.repo, &["update-ref", "refs/remotes/origin/old", &f.main]).await;
+        }
+
+        /// A rename whose old branch is already gone on the remote is done, and leaves the
+        /// row the fetch settings tie to another branch as it was.
+        #[tokio::test]
+        async fn an_already_gone_old_branch_leaves_another_branchs_tracking_ref() {
+            let f = fixture("rr-gone-other-row").await;
+            remap_old_row_to_other(&f).await;
+            let bare = f.bare.clone();
+            let hook = hook_at(RemoteRenamePhase::BeforeDelete, move || {
+                let bare = bare.clone();
+                async move {
+                    run(&bare, &["update-ref", "-d", "refs/heads/old"]).await;
+                }
+            });
+            let outcome = act_hooked(&f, hook).await;
+            assert!(
+                matches!(outcome, RemoteRenameOutcome::Renamed { .. }),
+                "{outcome:?}"
+            );
+            assert_eq!(remote_tip(&f, "old").await, None);
+            assert_eq!(
+                full_ref_tip(&f.repo, "refs/remotes/origin/old").await,
+                Some(f.main.clone())
+            );
+        }
+
+        /// An already-gone branch whose fetch settings can't be read is done and keeps its
+        /// tracking ref: the repository is away for the listing after the network read,
+        /// back for any spawn after it.
+        #[tokio::test]
+        async fn an_already_gone_branch_with_unread_fetch_settings_keeps_its_tracking_ref() {
+            use crate::git::runner::GIT_SPAWN_LOG;
+            let g = fixture("rr-gone-unread").await;
+            run(&g.bare, &["update-ref", "-d", "refs/heads/old"]).await;
+            let away = format!("{}-away", g.repo);
+            let spawned = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+            // 0: before the network read, 1: after it, 2: moved away, 3: moved back.
+            let step = Arc::new(AtomicUsize::new(0));
+            let log = {
+                let (repo, away) = (g.repo.clone(), away.clone());
+                let (spawned, step) = (spawned.clone(), step.clone());
+                Arc::new(move |args: &[&str]| {
+                    spawned.lock().unwrap().push(args.join(" "));
+                    match step.load(Ordering::SeqCst) {
+                        0 if args.contains(&"ls-remote") => step.store(1, Ordering::SeqCst),
+                        1 if args == ["config", "-z", "--list"] => {
+                            super::move_dir(&repo, &away);
+                            step.store(2, Ordering::SeqCst);
+                        }
+                        2 => {
+                            super::move_dir(&away, &repo);
+                            step.store(3, Ordering::SeqCst);
+                        }
+                        _ => {}
+                    }
+                })
+            };
+            let answer = GIT_SPAWN_LOG
+                .scope(
+                    log,
+                    super::super::delete_remote_branch_leased(
+                        &AppState::default(),
+                        &g.repo,
+                        "origin",
+                        "old",
+                        &g.main,
+                    ),
+                )
+                .await;
+            let step = step.load(Ordering::SeqCst);
+            if step == 2 {
+                super::move_dir(&away, &g.repo);
+            }
+            let spawned = spawned.lock().unwrap().clone();
+            assert!(step >= 2, "fixture: {spawned:?}");
+            assert!(
+                matches!(answer, super::super::RemoteDeleteLeased::AlreadyGone),
+                "{spawned:?}"
+            );
+            assert_eq!(
+                full_ref_tip(&g.repo, "refs/remotes/origin/old").await,
+                Some(g.old.clone())
+            );
+            assert!(
+                !spawned.iter().any(|argv| argv.starts_with("update-ref")),
+                "{spawned:?}"
+            );
+        }
+
+        /// The plain delete's "remote ref does not exist" answer is done and drops only a
+        /// row the fetch settings tie to the branch; any other error comes back as it was.
+        #[tokio::test]
+        async fn a_plain_delete_of_a_gone_branch_drops_only_its_own_tracking_ref() {
+            let gone = || {
+                Err(AppError::Git {
+                    code: 1,
+                    stderr: "error: unable to delete 'old': remote ref does not exist".into(),
+                })
+            };
+            async fn answer(
+                f: &Fixture,
+                out: crate::error::AppResult<()>,
+            ) -> crate::error::AppResult<()> {
+                super::super::remote_delete_answer(&f.repo, "origin", "old", out).await
+            }
+            let f = fixture("rr-plain-gone").await;
+            answer(&f, gone()).await.unwrap();
+            assert_eq!(full_ref_tip(&f.repo, "refs/remotes/origin/old").await, None);
+
+            let g = fixture_beside(&f, "rr-plain-gone-other").await;
+            remap_old_row_to_other(&g).await;
+            answer(&g, gone()).await.unwrap();
+            assert_eq!(
+                full_ref_tip(&g.repo, "refs/remotes/origin/old").await,
+                Some(g.main.clone())
+            );
+
+            let h = fixture_beside(&f, "rr-plain-other-error").await;
+            let other = AppError::Git {
+                code: 1,
+                stderr: "fatal: unable to access the remote".into(),
+            };
+            let shown = format!("{other:?}");
+            let err = answer(&h, Err(other)).await.unwrap_err();
+            assert_eq!(format!("{err:?}"), shown);
+            assert_eq!(
+                full_ref_tip(&h.repo, "refs/remotes/origin/old").await,
+                Some(h.old.clone())
+            );
+        }
+
+        /// Another remote's entries are judged: in its own namespace the delete goes ahead,
+        /// writing this remote's rows it refuses.
+        #[tokio::test]
+        async fn another_remotes_entry_into_this_namespace_refuses_the_leased_remote_delete() {
+            let f = fixture("rr-delete-second-own").await;
+            run(&f.repo, &["remote", "add", "second", &f.bare]).await;
+            delete_at(&f, &f.old).await.unwrap();
+            assert_eq!(remote_tip(&f, "old").await, None);
+
+            let g = fixture_beside(&f, "rr-delete-second-into").await;
+            run(&g.repo, &["remote", "add", "second", &g.bare]).await;
+            set_fetch(&g.repo, "second", &["+refs/heads/*:refs/remotes/origin/*"]).await;
+            assert_fetch_settings_refused(&g, "second into origin/*").await;
+            assert_eq!(remote_tip(&g, "old").await, Some(g.old.clone()));
+        }
+
+        /// Another remote's case-variant namespace refuses the delete exactly where the
+        /// store's names alias.
+        #[tokio::test]
+        async fn a_case_variant_namespace_refuses_only_where_refs_alias() {
+            let f = fixture("rr-delete-case-namespace").await;
+            run(&f.repo, &["remote", "add", "second", &f.bare]).await;
+            set_fetch(&f.repo, "second", &["+refs/heads/*:refs/remotes/Origin/*"]).await;
+            if super::super::refs_can_alias_strict(&f.repo).await.unwrap() {
+                assert_fetch_settings_refused(&f, "second into Origin/*").await;
+                assert_eq!(remote_tip(&f, "old").await, Some(f.old.clone()));
+            } else {
+                delete_at(&f, &f.old).await.unwrap();
+                assert_eq!(remote_tip(&f, "old").await, None);
+            }
+        }
+
+        /// A legacy `remotes` file refuses the delete; that path as a file is a read
+        /// error; an empty folder changes nothing.
+        #[tokio::test]
+        async fn a_legacy_remotes_file_refuses_the_leased_remote_delete() {
+            let f = fixture("rr-delete-legacy").await;
+            let remotes = std::path::Path::new(&f.repo).join(".git").join("remotes");
+            std::fs::create_dir(&remotes).unwrap();
+            std::fs::write(
+                remotes.join("second"),
+                [
+                    "URL: ",
+                    &f.bare,
+                    "\nPull: +refs/heads/release/*:refs/remotes/origin/*\n",
+                ]
+                .concat(),
+            )
+            .unwrap();
+            assert_fetch_settings_refused(&f, "legacy remotes file").await;
+            assert_eq!(remote_tip(&f, "old").await, Some(f.old.clone()));
+
+            let g = fixture_beside(&f, "rr-delete-legacy-file").await;
+            let path = std::path::Path::new(&g.repo).join(".git").join("remotes");
+            std::fs::write(&path, "not a folder\n").unwrap();
+            assert!(std::fs::read_dir(&path).is_err(), "fixture: a read error");
+            let before = remote_refs(&g).await;
+            let err = delete_at(&g, &g.old).await.unwrap_err();
+            assert!(!matches!(err, AppError::Command(_)), "{err:?}");
+            assert_eq!(remote_refs(&g).await, before);
+            assert_eq!(
+                full_ref_tip(&g.repo, "refs/remotes/origin/old").await,
+                Some(g.old.clone())
+            );
+
+            let h = fixture_beside(&f, "rr-delete-legacy-empty").await;
+            std::fs::create_dir(std::path::Path::new(&h.repo).join(".git").join("remotes"))
+                .unwrap();
+            delete_at(&h, &h.old).await.unwrap();
+            assert_eq!(remote_tip(&h, "old").await, None);
+        }
+
+        /// Runs the leased delete with the repository moved away at the spawn whose argv is
+        /// exactly `target`, one of the push-URL helper's two reads, and checks that the
+        /// read's own error stops it: an `Err` that is no refusal sentence, `reads` the only
+        /// URL reads run, the failed one the last spawn, and nothing deleted. Returns every
+        /// argv spawned.
+        async fn assert_failed_url_read_stops_the_delete(
+            tag: &str,
+            target: &'static [&'static str],
+            reads: &[&str],
+        ) -> Vec<String> {
+            use crate::git::runner::GIT_SPAWN_LOG;
+            let f = fixture(tag).await;
+            let away = format!("{}-away", f.repo);
+            let spawned = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+            let moves = Arc::new(AtomicUsize::new(0));
+            let log = {
+                let (repo, away) = (f.repo.clone(), away.clone());
+                let (spawned, moves) = (spawned.clone(), moves.clone());
+                Arc::new(move |args: &[&str]| {
+                    spawned.lock().unwrap().push(args.join(" "));
+                    if args == target && moves.load(Ordering::SeqCst) == 0 {
+                        super::move_dir(&repo, &away);
+                        moves.store(1, Ordering::SeqCst);
+                    }
+                })
+            };
+            let deleted = GIT_SPAWN_LOG.scope(log, delete_at(&f, &f.old)).await;
+            let moved = moves.load(Ordering::SeqCst);
+            if moved == 1 {
+                super::move_dir(&away, &f.repo);
+            }
+            let spawned = spawned.lock().unwrap().clone();
+            assert_eq!(moved, 1, "fixture: {deleted:?} {spawned:?}");
+            assert!(
+                matches!(&deleted, Err(e) if !matches!(e, AppError::Command(_))),
+                "{deleted:?}"
+            );
+            let url_reads: Vec<&str> = spawned
+                .iter()
+                .map(String::as_str)
+                .filter(|argv| argv.starts_with("remote get-url"))
+                .collect();
+            assert_eq!(url_reads, reads, "{spawned:?}");
+            assert_eq!(
+                spawned.last().map(String::as_str),
+                reads.last().copied(),
+                "nothing after the failed read: {spawned:?}"
+            );
+            assert_eq!(remote_tip(&f, "old").await, Some(f.old.clone()));
+            assert_eq!(
+                full_ref_tip(&f.repo, "refs/remotes/origin/old").await,
+                Some(f.old.clone())
+            );
+            spawned
+        }
+
+        /// The push-URL helper's first read, of the fetch URL, failing stops the leased
+        /// delete with that read's own error, with nothing read, dropped or pushed after it.
+        #[tokio::test]
+        async fn a_failed_fetch_url_read_stops_the_leased_remote_delete() {
+            let spawned = assert_failed_url_read_stops_the_delete(
+                "rr-delete-unread-fetch-url",
+                &["remote", "get-url", "origin"],
+                &["remote get-url origin"],
+            )
+            .await;
+            assert_eq!(
+                spawned.iter().rev().nth(1).map(String::as_str),
+                Some("symbolic-ref refs/remotes/origin/HEAD"),
+                "the guard's read, not the credential read: {spawned:?}"
+            );
+        }
+
+        /// The push-URL helper's second read, of the push URLs, failing stops the leased
+        /// delete with that read's own error, with nothing read, dropped or pushed after it.
+        #[tokio::test]
+        async fn a_failed_push_url_read_stops_the_leased_remote_delete() {
+            assert_failed_url_read_stops_the_delete(
+                "rr-delete-unread-push-url",
+                &["remote", "get-url", "--push", "--all", "origin"],
+                &[
+                    "remote get-url origin",
+                    "remote get-url --push --all origin",
+                ],
+            )
+            .await;
+        }
+
+        /// A leased delete with no tip, or an empty one, refuses with S4 before any git
+        /// runs; the remote `.` passes the plain delete's refusals and is refused before the
+        /// push URL read.
+        #[tokio::test]
+        async fn a_remote_delete_without_a_tip_refuses_before_any_git() {
+            use crate::git::runner::GIT_SPAWN_LOG;
+            const S4: &str = "Couldn't read which commit origin/old is at, so it wasn't deleted. Fetch, then try again.";
+            let f = fixture("rr-delete-no-tip").await;
+            let state = AppState::default();
+            let spawned = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+            let log = {
+                let spawned = spawned.clone();
+                Arc::new(move |args: &[&str]| spawned.lock().unwrap().push(args.join(" ")))
+            };
+            for tip in [None, Some("")] {
+                let refused = GIT_SPAWN_LOG
+                    .scope(
+                        log.clone(),
+                        super::super::delete_remote_branch_at_tip(
+                            &state, &f.repo, "origin", "old", tip,
+                        ),
+                    )
+                    .await;
+                assert!(
+                    matches!(&refused, Err(AppError::Command(m)) if m == S4),
+                    "{tip:?}: {refused:?}"
+                );
+                let ran = spawned.lock().unwrap().clone();
+                assert!(ran.is_empty(), "{tip:?}: {ran:?}");
+                assert_eq!(remote_tip(&f, "old").await, Some(f.old.clone()));
+                assert_eq!(
+                    full_ref_tip(&f.repo, "refs/remotes/origin/old").await,
+                    Some(f.old.clone())
+                );
+            }
+
+            let dot = GIT_SPAWN_LOG
+                .scope(
+                    log,
+                    super::super::delete_remote_branch_at_tip(
+                        &state,
+                        &f.repo,
+                        ".",
+                        "old",
+                        Some(f.old.as_str()),
+                    ),
+                )
+                .await;
+            assert!(
+                matches!(&dot, Err(AppError::InvalidArgument(m)) if m == "invalid remote: ."),
+                "{dot:?}"
+            );
+            let ran = spawned.lock().unwrap().clone();
+            assert_eq!(
+                ran.last().map(String::as_str),
+                Some("symbolic-ref refs/remotes/./HEAD"),
+                "{ran:?}"
+            );
+            assert_eq!(remote_tip(&f, "old").await, Some(f.old.clone()));
+        }
+
+        /// A rev-expression name the plain delete's refusals let through is refused with
+        /// the leased delete's own error before the push-URL read, so a split push URL
+        /// doesn't turn it into the different-address refusal.
+        #[tokio::test]
+        async fn a_rev_expression_name_refuses_before_the_push_url_read() {
+            use crate::git::runner::GIT_SPAWN_LOG;
+            let (f, push) = split_push_fixture("rr-delete-rev-name").await;
+            run(&f.repo, &["config", "remote.origin.pushurl", &push]).await;
+            let pushes_to = run(&f.repo, &["remote", "get-url", "--push", "origin"]).await;
+            assert_eq!(pushes_to.trim(), push, "fixture");
+            let state = AppState::default();
+            let spawned = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+            let log = {
+                let spawned = spawned.clone();
+                Arc::new(move |args: &[&str]| spawned.lock().unwrap().push(args.join(" ")))
+            };
+            let refused = GIT_SPAWN_LOG
+                .scope(
+                    log,
+                    super::super::delete_remote_branch_at_tip(
+                        &state,
+                        &f.repo,
+                        "origin",
+                        "old~1",
+                        Some(f.old.as_str()),
+                    ),
+                )
+                .await;
+            assert!(
+                matches!(&refused, Err(AppError::InvalidArgument(m)) if m == "invalid branch name: old~1"),
+                "{refused:?}"
+            );
+            let ran = spawned.lock().unwrap().clone();
+            assert!(
+                !ran.iter().any(|argv| argv.starts_with("remote get-url")),
+                "{ran:?}"
+            );
+            assert_eq!(
+                full_ref_tip(&push, "refs/heads/old").await,
+                Some(f.old.clone())
+            );
+            assert_eq!(remote_tip(&f, "old").await, Some(f.old.clone()));
+            assert_eq!(
+                full_ref_tip(&f.repo, "refs/remotes/origin/old").await,
+                Some(f.old.clone())
+            );
+        }
+
+        /// The check's read of the remote tip: a commit this store lacks is `remoteAhead`,
+        /// one it holds goes on to the ancestry test, and a corrupt one is the check's `Err`.
+        #[tokio::test]
+        async fn the_remote_tip_read_tells_absent_from_corrupt() {
+            let f = fixture("rr-tip-read").await;
+            let state = AppState::default();
+            let check = || remote_rename_check(&state, &f.repo, "old", Some("new"), "origin", None);
+            let clear = RemoteRenameCheck::Clear {
+                old_tip: f.old.clone(),
+            };
+            assert_eq!(check().await.unwrap(), clear, "held and contained");
+
+            let c2 = second_clone(&f).await;
+            commit(&c2, "remote only").await;
+            run(&c2, &["push", "-q", "origin", "old"]).await;
+            let ahead_tip = remote_tip(&f, "old").await.unwrap();
+            assert!(
+                !git_ok(&f.repo, &["cat-file", "-e", &ahead_tip]).await,
+                "fixture: the remote tip is absent here"
+            );
+            let ahead = RemoteRenameCheck::Refused {
+                refusal: RemoteRenameRefusal::RemoteAhead,
+            };
+            assert_eq!(check().await.unwrap(), ahead, "absent");
+
+            let loose = std::path::Path::new(&f.repo)
+                .join(".git/objects")
+                .join(&ahead_tip[..2])
+                .join(&ahead_tip[2..]);
+            std::fs::create_dir_all(loose.parent().unwrap()).unwrap();
+            std::fs::write(&loose, "garbage").unwrap();
+            let read = check().await;
+            assert!(
+                matches!(&read, Err(AppError::Git { .. })),
+                "corrupt: {read:?}"
+            );
+        }
+
+        /// The check reads the fetch URL past the remote URL cache, so a `set-url` made
+        /// since a cached read is the URL it compares with the live push URL.
+        #[tokio::test]
+        async fn the_check_reads_the_fetch_url_uncached() {
+            let f = fixture("rr-url-uncached").await;
+            let moved = format!("{}/moved.git", f.base);
+            run(&f.base, &["clone", "-q", "--bare", &f.bare, &moved]).await;
+            let url = || crate::git::remote::git_remote_url(f.repo.clone(), "origin".into());
+            let cached = url().await.unwrap();
+            run(&f.repo, &["remote", "set-url", "origin", &moved]).await;
+            assert_eq!(
+                url().await.unwrap(),
+                cached,
+                "fixture: the cache answers the old URL"
+            );
+            let state = AppState::default();
+            let check = remote_rename_check(&state, &f.repo, "old", Some("new"), "origin", None);
+            let clear = RemoteRenameCheck::Clear {
+                old_tip: f.old.clone(),
+            };
+            assert_eq!(check.await.unwrap(), clear);
+        }
+
+        /// Under `push.followTags`, a tag the remote refuses fails neither the push nor the
+        /// delete: both carry `--no-follow-tags`.
+        #[tokio::test]
+        async fn follow_tags_never_fails_a_rename_that_landed() {
+            let f = fixture("rr-follow-tags").await;
+            run(&f.repo, &["config", "push.followTags", "true"]).await;
+            run(&f.repo, &["tag", "-a", "v-follow", "-m", "v", &f.old]).await;
+            let hook = std::path::Path::new(&f.bare).join("hooks").join("update");
+            std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+            std::fs::write(
+                &hook,
+                "#!/bin/sh\ncase \"$1\" in refs/tags/*) echo no tags >&2; exit 1;; esac\nexit 0\n",
+            )
+            .unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            let outcome = act(&f, "new", None).await;
+            assert!(
+                matches!(outcome, RemoteRenameOutcome::Renamed { warning: None }),
+                "{outcome:?}"
+            );
+            assert_eq!(remote_tip(&f, "old").await, None);
+            assert_eq!(remote_tip(&f, "new").await, Some(f.old.clone()));
+            assert_eq!(
+                config_get(&f.repo, "branch.new.merge").await,
+                "refs/heads/new"
+            );
+            assert_eq!(full_ref_tip(&f.bare, "refs/tags/v-follow").await, None);
+        }
+
+        /// A branch moved back before the push leaves the old remote branch alone.
+        #[tokio::test]
+        async fn a_push_missing_the_old_tip_keeps_the_old_branch() {
+            let f = fixture("rr-notinpush").await;
+            let (repo, main) = (f.repo.clone(), f.main.clone());
+            let hook = hook_at(RemoteRenamePhase::BeforePush, move || {
+                let (repo, main) = (repo.clone(), main.clone());
+                async move {
+                    run(&repo, &["update-ref", "refs/heads/new", &main]).await;
+                }
+            });
+            let outcome = act_hooked(&f, hook).await;
+            assert!(
+                matches!(
+                    outcome,
+                    RemoteRenameOutcome::OldKept {
+                        cause: OldKeptCause::NotInPush,
+                        ..
+                    }
+                ),
+                "{outcome:?}"
+            );
+            assert_eq!(remote_tip(&f, "old").await, Some(f.old.clone()));
+            assert_eq!(remote_tip(&f, "new").await, Some(f.main.clone()));
+        }
+
+        /// Under a wildcard that covers `old` and not `new`, a push missing the old tip
+        /// keeps the old branch and carries the fetch-settings sentence.
+        #[tokio::test]
+        async fn a_kept_old_branch_carries_the_fetch_settings_sentence() {
+            let f = fixture("rr-narrow-notinpush").await;
+            let fetch = "+refs/heads/ol*:refs/remotes/origin/ol*";
+            run(
+                &f.repo,
+                &["config", "--replace-all", "remote.origin.fetch", fetch],
+            )
+            .await;
+            let (repo, main) = (f.repo.clone(), f.main.clone());
+            let hook = hook_at(RemoteRenamePhase::BeforePush, move || {
+                let (repo, main) = (repo.clone(), main.clone());
+                async move {
+                    run(&repo, &["update-ref", "refs/heads/new", &main]).await;
+                }
+            });
+            let outcome = act_hooked(&f, hook).await;
+            let RemoteRenameOutcome::OldKept {
+                warning: Some(warning),
+                cause: OldKeptCause::NotInPush,
+            } = &outcome
+            else {
+                panic!("{outcome:?}");
+            };
+            assert_eq!(
+                warning,
+                "new shows no upstream here because this clone's fetch settings don't include it on origin."
+            );
+            assert_eq!(remote_tip(&f, "old").await, Some(f.old.clone()));
+            assert_eq!(remote_tip(&f, "new").await, Some(f.main.clone()));
+        }
+
+        /// A tracking ref deleted between the push and the upstream read, under the default
+        /// wildcard and a right config, leaves the read unconfirmed: no sentence is added.
+        #[tokio::test]
+        async fn a_tracking_ref_gone_before_the_upstream_read_adds_no_sentence() {
+            let f = fixture("rr-tracking-gone").await;
+            let repo = f.repo.clone();
+            let hook = hook_at(RemoteRenamePhase::AfterPush, move || {
+                let repo = repo.clone();
+                async move {
+                    run(&repo, &["update-ref", "-d", "refs/remotes/origin/new"]).await;
+                }
+            });
+            let outcome = act_hooked(&f, hook).await;
+            assert!(
+                matches!(&outcome, RemoteRenameOutcome::Renamed { warning: None }),
+                "{outcome:?}"
+            );
+            assert_eq!(config_get(&f.repo, "branch.new.remote").await, "origin");
+            assert_eq!(
+                config_get(&f.repo, "branch.new.merge").await,
+                "refs/heads/new"
+            );
+            assert_eq!(full_ref_tip(&f.repo, "refs/remotes/origin/new").await, None);
+            assert_eq!(remote_tip(&f, "new").await, Some(f.old.clone()));
+        }
+
+        const LOST_UPSTREAM: &str = "Couldn't set new's upstream to origin/new.";
+
+        /// Holds `.git/config.lock` from `BeforePush` through the push's return, so the
+        /// `-u` lands while its upstream write and the push's own repair both lose; the
+        /// lock is released at `AfterPush`. `move_back` resets `new` one commit back before
+        /// the push; `dead_url` then points `origin` at a missing repository.
+        fn lost_upstream_hook(
+            f: &Fixture,
+            move_back: bool,
+            dead_url: bool,
+        ) -> RemoteRenamePhaseHook {
+            let (repo, main, base) = (f.repo.clone(), f.main.clone(), f.base.clone());
+            Arc::new(move |phase| {
+                let (repo, main, base) = (repo.clone(), main.clone(), base.clone());
+                Box::pin(async move {
+                    match phase {
+                        RemoteRenamePhase::BeforePush => {
+                            crate::git::runner::hold_config_lock(&repo);
+                            if move_back {
+                                run(&repo, &["update-ref", "refs/heads/new", &main]).await;
+                            }
+                        }
+                        RemoteRenamePhase::AfterPush => {
+                            let lock = std::path::Path::new(&repo).join(".git/config.lock");
+                            std::fs::remove_file(lock).expect("the held config.lock");
+                            if dead_url {
+                                let dead = format!("{base}/missing.git");
+                                run(&repo, &["remote", "set-url", "origin", &dead]).await;
+                                crate::git::remote::invalidate_remote_url_cache(&repo, "origin");
+                            }
+                        }
+                        RemoteRenamePhase::BeforeDelete => {}
+                    }
+                })
+            })
+        }
+
+        /// A `-u` that lost the config lock leaves `new` tracking `origin/old`, whose
+        /// tracking ref still holds the old tip; the proof must not take it for the push.
+        #[tokio::test]
+        async fn a_lost_upstream_is_never_the_containment_proof() {
+            let f = fixture("rr-lost-back").await;
+            let outcome = act_hooked(&f, lost_upstream_hook(&f, true, false)).await;
+            assert_eq!(
+                config_get(&f.repo, "branch.new.merge").await,
+                "refs/heads/old",
+                "the upstream write was lost"
+            );
+            let RemoteRenameOutcome::OldKept {
+                warning: Some(warning),
+                cause: OldKeptCause::NotInPush,
+            } = &outcome
+            else {
+                panic!("{outcome:?}");
+            };
+            assert_eq!(warning, LOST_UPSTREAM);
+            assert_eq!(remote_tip(&f, "old").await, Some(f.old.clone()));
+            assert_eq!(remote_tip(&f, "new").await, Some(f.main.clone()));
+
+            let g = fixture_beside(&f, "rr-lost-kept").await;
+            let outcome = act_hooked(&g, lost_upstream_hook(&g, false, false)).await;
+            let RemoteRenameOutcome::Renamed {
+                warning: Some(warning),
+            } = &outcome
+            else {
+                panic!("{outcome:?}");
+            };
+            assert_eq!(warning, LOST_UPSTREAM);
+            assert_eq!(remote_tip(&g, "old").await, None);
+            assert_eq!(remote_tip(&g, "new").await, Some(g.old.clone()));
+        }
+
+        /// A live read that fails leaves the proof unknown: nothing is deleted.
+        #[tokio::test]
+        async fn an_unverified_push_keeps_the_old_branch() {
+            let f = fixture("rr-unverified").await;
+            let outcome = act_hooked(&f, lost_upstream_hook(&f, false, true)).await;
+            set_url(&f, &f.bare).await;
+            let RemoteRenameOutcome::OldKept {
+                warning: Some(warning),
+                cause: OldKeptCause::Unverified,
+            } = &outcome
+            else {
+                panic!("{outcome:?}");
+            };
+            assert_eq!(warning, LOST_UPSTREAM);
+            assert_eq!(remote_tip(&f, "old").await, Some(f.old.clone()));
+            assert_eq!(remote_tip(&f, "new").await, Some(f.old.clone()));
+        }
+
+        /// The lease tells a moved old branch from a deleted one.
+        #[tokio::test]
+        async fn the_lease_tells_a_moved_old_branch_from_a_deleted_one() {
+            let f = fixture("rr-moved").await;
+            let c2 = second_clone(&f).await;
+            let hook = hook_at(RemoteRenamePhase::BeforeDelete, move || {
+                let c2 = c2.clone();
+                async move {
+                    commit(&c2, "moved").await;
+                    run(&c2, &["push", "-q", "origin", "old"]).await;
+                }
+            });
+            let outcome = act_hooked(&f, hook).await;
+            assert!(
+                matches!(
+                    outcome,
+                    RemoteRenameOutcome::OldKept {
+                        cause: OldKeptCause::Moved,
+                        ..
+                    }
+                ),
+                "{outcome:?}"
+            );
+            assert!(remote_tip(&f, "old").await.is_some_and(|tip| tip != f.old));
+            assert_eq!(remote_tip(&f, "new").await, Some(f.old.clone()));
+
+            let g = fixture_beside(&f, "rr-gone").await;
+            let bare = g.bare.clone();
+            let hook = hook_at(RemoteRenamePhase::BeforeDelete, move || {
+                let bare = bare.clone();
+                async move {
+                    run(&bare, &["update-ref", "-d", "refs/heads/old"]).await;
+                }
+            });
+            let outcome = act_hooked(&g, hook).await;
+            assert!(
+                matches!(outcome, RemoteRenameOutcome::Renamed { .. }),
+                "{outcome:?}"
+            );
+            assert_eq!(full_ref_tip(&g.repo, "refs/remotes/origin/old").await, None);
+            assert_eq!(remote_tip(&g, "new").await, Some(g.old.clone()));
+
+            // The lease names its tip: an implicit one would read the tracking ref, which a
+            // fetch moved to the new tip, and delete the moved branch.
+            let h = fixture_beside(&f, "rr-moved-fetched").await;
+            let (c3, repo) = (second_clone(&h).await, h.repo.clone());
+            let moved_in = c3.clone();
+            let hook = hook_at(RemoteRenamePhase::BeforeDelete, move || {
+                let (c3, repo) = (c3.clone(), repo.clone());
+                async move {
+                    commit(&c3, "moved").await;
+                    run(&c3, &["push", "-q", "origin", "old"]).await;
+                    run(&repo, &["fetch", "-q", "origin"]).await;
+                }
+            });
+            let outcome = act_hooked(&h, hook).await;
+            assert!(
+                matches!(
+                    outcome,
+                    RemoteRenameOutcome::OldKept {
+                        cause: OldKeptCause::Moved,
+                        ..
+                    }
+                ),
+                "{outcome:?}"
+            );
+            let moved = full_ref_tip(&moved_in, "refs/heads/old").await;
+            assert!(moved.is_some() && moved != Some(h.old.clone()));
+            let tracking = full_ref_tip(&h.repo, "refs/remotes/origin/old").await;
+            assert_eq!(tracking, moved, "fixture: the fetch moved the tracking ref");
+            assert_eq!(remote_tip(&h, "old").await, moved);
+        }
+
+        /// The remote's own refusal comes back verbatim, without its padding.
+        #[tokio::test]
+        async fn a_remote_that_denies_deletes_keeps_the_old_branch() {
+            let f = fixture("rr-deny").await;
+            run(&f.bare, &["config", "receive.denyDeletes", "true"]).await;
+            let outcome = act(&f, "new", None).await;
+            let RemoteRenameOutcome::OldKept {
+                cause: OldKeptCause::Rejected { detail },
+                ..
+            } = &outcome
+            else {
+                panic!("{outcome:?}");
+            };
+            assert_eq!(detail, "error: denying ref deletion for refs/heads/old");
+            assert_eq!(remote_tip(&f, "old").await, Some(f.old.clone()));
+            assert_eq!(remote_tip(&f, "new").await, Some(f.old.clone()));
+        }
+
+        /// The proof reads the live tip under a remapped fetch refspec and under a wildcard
+        /// that covers `old` and not `new`; the `-u` still writes the remapped tracking ref,
+        /// and only the uncovered `new` gets the fetch-settings sentence.
+        #[tokio::test]
+        async fn the_containment_proof_follows_the_fetch_refspec() {
+            let f = fixture("rr-mapped").await;
+            let fetch = "+refs/heads/*:refs/remotes/origin/mapped/*";
+            run(
+                &f.repo,
+                &["config", "--replace-all", "remote.origin.fetch", fetch],
+            )
+            .await;
+            run(
+                &f.repo,
+                &["update-ref", "refs/remotes/origin/mapped/old", &f.old],
+            )
+            .await;
+            run(&f.repo, &["update-ref", "-d", "refs/remotes/origin/old"]).await;
+            let mapped = act(&f, "new", None).await;
+
+            let g = fixture_beside(&f, "rr-narrow").await;
+            // A wildcard that covers `old` and not `new`: no check refuses it.
+            let fetch = "+refs/heads/ol*:refs/remotes/origin/ol*";
+            run(
+                &g.repo,
+                &["config", "--replace-all", "remote.origin.fetch", fetch],
+            )
+            .await;
+            let narrow = act(&g, "new", None).await;
+            // The narrow `new` reads untracked by its atoms while its config is right: the
+            // live read proves it, and the warning says the fetch settings leave it no
+            // upstream here, never that the upstream wasn't set.
+            assert!(
+                matches!(&mapped, RemoteRenameOutcome::Renamed { warning: None }),
+                "mapped: {mapped:?}"
+            );
+            let RemoteRenameOutcome::Renamed {
+                warning: Some(warning),
+            } = &narrow
+            else {
+                panic!("narrow: {narrow:?}");
+            };
+            assert_eq!(
+                warning,
+                "new shows no upstream here because this clone's fetch settings don't include it on origin."
+            );
+            assert_eq!(config_get(&g.repo, "branch.new.remote").await, "origin");
+            assert_eq!(
+                config_get(&g.repo, "branch.new.merge").await,
+                "refs/heads/new"
+            );
+            let narrow_line = super::super::read_branch_upstream(&g.repo, "new")
+                .await
+                .unwrap();
+            assert!(
+                narrow_line
+                    .as_ref()
+                    .is_none_or(|up| up.tracking_ref.is_empty()),
+                "{narrow_line:?}"
+            );
+            assert_eq!(full_ref_tip(&f.repo, "refs/remotes/origin/new").await, None);
+            assert_eq!(
+                full_ref_tip(&f.repo, "refs/remotes/origin/mapped/new").await,
+                Some(f.old.clone())
+            );
+            assert_eq!(remote_tip(&f, "old").await, None);
+            assert_eq!(remote_tip(&g, "new").await, Some(g.old.clone()));
+            assert_eq!(remote_tip(&g, "old").await, None);
+        }
+
+        /// A new name no fetch entry can map, or one a negative entry excludes, refuses as
+        /// `NewNotFetched` before the network read. Beside the exact old entry, an exact
+        /// entry for the new name, a narrow wildcard and a short source pass that rule and
+        /// reach the old-name rule, which refuses. The standard and remapped wildcards are
+        /// clear, and so is a short negative entry beside the standard wildcard. No entry at
+        /// all reads as not tracking, which refuses first.
+        #[tokio::test]
+        async fn a_new_name_outside_the_fetch_refspec_refuses_the_remote_step() {
+            use RemoteRenameRefusal as R;
+            let f = fixture("rr-unfetched").await;
+            let repo = f.repo.as_str();
+            let set_fetch = |entries: &'static [&'static str]| async move {
+                run(repo, &["config", "--unset-all", "remote.origin.fetch"]).await;
+                for entry in entries {
+                    run(repo, &["config", "--add", "remote.origin.fetch", entry]).await;
+                }
+            };
+            let check = |new: &'static str| async move {
+                remote_rename_check(&AppState::default(), repo, "old", Some(new), "origin", None)
+                    .await
+                    .unwrap()
+            };
+            let clear = RemoteRenameCheck::Clear {
+                old_tip: f.old.clone(),
+            };
+            const OLD: &str = "+refs/heads/old:refs/remotes/origin/old";
+            // Past the new-name rule, the exact old entry refuses through the old-name one.
+            let old_named = RemoteRenameCheck::Refused {
+                refusal: R::OldFetchedByName,
+            };
+
+            set_fetch(&[OLD]).await;
+            assert_eq!(local_refusal(&f, "new").await, R::NewNotFetched);
+            set_fetch(&[OLD, "+refs/heads/new:refs/remotes/origin/new"]).await;
+            assert_eq!(check("new").await, old_named, "an exact entry for the name");
+            set_fetch(&[OLD, "+refs/heads/feat-*:refs/remotes/origin/feat-*"]).await;
+            assert_eq!(check("new").await, old_named, "a narrow wildcard");
+            set_fetch(&[OLD, "+new:refs/remotes/origin/new"]).await;
+            assert_eq!(check("new").await, old_named, "a short source for the name");
+            assert_eq!(
+                check("other").await,
+                old_named,
+                "a short source for another name"
+            );
+            set_fetch(&["+refs/heads/*:refs/remotes/origin/*"]).await;
+            assert_eq!(check("new").await, clear, "the standard wildcard");
+            set_fetch(&["+refs/heads/*:refs/remotes/origin/mapped/*"]).await;
+            run(
+                repo,
+                &["update-ref", "refs/remotes/origin/mapped/old", &f.old],
+            )
+            .await;
+            assert_eq!(check("new").await, clear, "a remapped wildcard");
+            // A negative entry excluding the name refuses whatever maps it, ahead of the
+            // old-name rule; one git does not apply to the name lets the check through.
+            const WILD: &str = "+refs/heads/*:refs/remotes/origin/*";
+            set_fetch(&[WILD, "^refs/heads/new"]).await;
+            assert_eq!(local_refusal(&f, "new").await, R::NewNotFetched);
+            set_fetch(&[WILD, "^refs/heads/n*"]).await;
+            assert_eq!(local_refusal(&f, "new").await, R::NewNotFetched);
+            set_fetch(&[WILD, OLD, "^refs/heads/new"]).await;
+            assert_eq!(local_refusal(&f, "new").await, R::NewNotFetched);
+            set_fetch(&[WILD, "^new"]).await;
+            assert_eq!(check("new").await, clear, "a short negative entry");
+            // No entry: the upstream reads as not live, which refuses first.
+            set_fetch(&[]).await;
+            assert_eq!(local_refusal(&f, "new").await, R::NotTracking);
+
+            for (listed, refused) in [
+                ("+refs/heads/old:refs/remotes/origin/old\n", true),
+                ("refs/heads/old\n", true),
+                (
+                    "+refs/heads/old:refs/remotes/origin/old\n^refs/heads/x\n",
+                    true,
+                ),
+                ("+refs/heads/old:a\n+refs/heads/new:b\n", false),
+                ("+refs/heads/*:refs/remotes/origin/*\n", false),
+                ("+refs/heads/feat-*:refs/remotes/origin/feat-*\n", false),
+                ("+refs/heads/old:a\n+new:refs/remotes/origin/new\n", false),
+                ("+refs/heads/old:a\nnew\n", false),
+                ("^refs/heads/old\n", false),
+                ("\n", false),
+                ("", false),
+            ] {
+                assert_eq!(
+                    super::super::fetch_sources_never_map(listed, "refs/heads/new", "new"),
+                    refused,
+                    "{listed:?}"
+                );
+            }
+            // A branch named `refs/foo`: git resolves the source `refs/foo` to it.
+            assert!(!super::super::fetch_sources_never_map(
+                "+refs/heads/old:a\n+refs/foo:refs/remotes/origin/foo\n",
+                "refs/heads/refs/foo",
+                "refs/foo"
+            ));
+        }
+
+        /// A negative entry refuses the new name when its pattern excludes the full ref the
+        /// way git's fetch does. Without `*` only the identical name, so a short pattern or
+        /// a case variant never does; with one, a prefix before the first `*` and a suffix
+        /// after it that fit without overlapping, so a pattern starting with `*` can. An
+        /// entry git cannot parse as negative never refuses.
+        #[test]
+        fn a_negative_fetch_entry_excludes_the_new_name_by_gits_rule() {
+            for (negative, refused) in [
+                ("^refs/heads/new", true),
+                ("^refs/heads/n*", true),
+                ("^refs/heads/*w", true),
+                ("^refs/heads/new*", true),
+                ("^refs/heads/ne*w", true),
+                ("^refs/heads/*", true),
+                ("^refs/*", true),
+                ("^*new", true),
+                ("^*/new", true),
+                ("^*w", true),
+                ("^refs/heads/*/new", false),
+                ("^refs/tags/*", false),
+                ("^refs/heads/x*", false),
+                ("^new", false),
+                ("^heads/new", false),
+                ("^refs/heads/NEW", false),
+                ("^+refs/heads/new", false),
+                ("+^refs/heads/new", false),
+                ("^refs/heads/n**", false),
+                ("^refs/heads/newer", false),
+                ("^refs/heads/ne*wx", false),
+            ] {
+                let listed = ["+refs/heads/*:refs/remotes/origin/*", negative, ""].join("\n");
+                assert_eq!(
+                    super::super::fetch_sources_never_map(&listed, "refs/heads/new", "new"),
+                    refused,
+                    "{listed:?}"
+                );
+            }
+            // With no positive entry at all, the negative one still answers.
+            assert!(super::super::fetch_sources_never_map(
+                "^refs/heads/new\n",
+                "refs/heads/new",
+                "new"
+            ));
+        }
+
+        /// The old-name matcher: each spelling git resolves to the branch, alone or beside a
+        /// wildcard; never a negative entry, a glob, a case variant or another branch.
+        #[test]
+        fn the_old_name_matcher_reads_each_spelling_git_resolves_to_the_branch() {
+            const WILD: &str = "+refs/heads/*:refs/remotes/origin/*";
+            let named = [
+                "+refs/heads/old:refs/remotes/origin/old",
+                "refs/heads/old:refs/remotes/origin/old",
+                "old:refs/remotes/origin/old",
+                "+old:refs/remotes/origin/old",
+                "heads/old:refs/remotes/origin/old",
+                "+heads/old:refs/remotes/origin/old",
+                "refs/heads/old",
+                "+refs/heads/old",
+                "refs/heads/old:",
+                "old",
+                "heads/old",
+                "refs/heads/old:refs/remotes/origin/x",
+            ];
+            for entry in named {
+                for listed in [format!("{entry}\n"), format!("{WILD}\n{entry}\n")] {
+                    assert!(
+                        super::super::fetch_entry_names_branch(&listed, "refs/heads/old", "old"),
+                        "{listed:?}"
+                    );
+                }
+            }
+            for listed in [
+                "^refs/heads/old\n",
+                "+refs/heads/*:refs/remotes/origin/*\n",
+                "+refs/heads/ol*:refs/remotes/origin/ol*\n",
+                "refs/heads/OLD:refs/remotes/origin/OLD\n",
+                "refs/heads/other:refs/remotes/origin/other\n",
+                "refs/heads/old2:refs/remotes/origin/old2\n",
+                "refs/heads/old/x:refs/remotes/origin/old/x\n",
+                "refs/heads/xold:refs/remotes/origin/xold\n",
+                "heads/olds\n",
+                "",
+                "\n",
+            ] {
+                assert!(
+                    !super::super::fetch_entry_names_branch(listed, "refs/heads/old", "old"),
+                    "{listed:?}"
+                );
+            }
+            // A branch named `refs/foo`: its bare spelling is the source `refs/foo`.
+            assert!(super::super::fetch_entry_names_branch(
+                "+refs/foo:refs/remotes/origin/foo\n",
+                "refs/heads/refs/foo",
+                "refs/foo"
+            ));
+        }
+
+        /// A positive fetch entry naming the old branch (full, `heads/` or bare source; any,
+        /// an empty or no destination) refuses before the network read, once a new name is
+        /// given and the new-name rule let the configuration through; the default clone and
+        /// a negative entry for the old branch stay clear.
+        #[tokio::test]
+        async fn an_old_name_in_the_fetch_settings_refuses_the_remote_step() {
+            use RemoteRenameRefusal as R;
+            const WILD: &str = "+refs/heads/*:refs/remotes/origin/*";
+            const OLD: &str = "+refs/heads/old:refs/remotes/origin/old";
+            let f = fixture("rr-old-fetched").await;
+            let repo = f.repo.as_str();
+            let set_fetch = |entries: &'static [&'static str]| async move {
+                run(repo, &["config", "--unset-all", "remote.origin.fetch"]).await;
+                for entry in entries {
+                    run(repo, &["config", "--add", "remote.origin.fetch", entry]).await;
+                }
+            };
+            let check = |new: Option<&'static str>| async move {
+                remote_rename_check(&AppState::default(), repo, "old", new, "origin", None)
+                    .await
+                    .unwrap()
+            };
+            let clear = RemoteRenameCheck::Clear {
+                old_tip: f.old.clone(),
+            };
+            let rows: [&'static [&'static str]; 7] = [
+                &[WILD, OLD],
+                &[WILD, "+old:refs/remotes/origin/old"],
+                &[WILD, "old:refs/remotes/origin/old"],
+                &[WILD, "heads/old:refs/remotes/origin/old"],
+                &[WILD, "refs/heads/old"],
+                &[WILD, "refs/heads/old:"],
+                &[OLD, "+refs/heads/new:refs/remotes/origin/new"],
+            ];
+            for entries in rows {
+                set_fetch(entries).await;
+                assert_eq!(
+                    local_refusal(&f, "new").await,
+                    R::OldFetchedByName,
+                    "{entries:?}"
+                );
+            }
+            // A single-branch clone of `old` answers `NewNotFetched`: that rule runs first.
+            set_fetch(&[OLD]).await;
+            assert_eq!(local_refusal(&f, "new").await, R::NewNotFetched);
+            assert_eq!(check(None).await, clear, "no name typed, single branch");
+            set_fetch(&[OLD, "+refs/heads/x:refs/remotes/origin/x"]).await;
+            assert_eq!(local_refusal(&f, "new").await, R::NewNotFetched);
+            set_fetch(&[WILD, OLD]).await;
+            assert_eq!(check(None).await, clear, "no name typed, exact old entry");
+            set_fetch(&[WILD]).await;
+            assert_eq!(check(Some("new")).await, clear, "the default clone");
+            set_fetch(&[WILD, "^refs/heads/old"]).await;
+            assert_eq!(check(Some("new")).await, clear, "a negative old entry");
+        }
+
+        /// The fetch-settings sentence needs an answered upstream read with no tracking ref
+        /// mapped and a config that names the upstream; the lost-upstream sentence needs that
+        /// config read to answer the opposite, so the two never pair.
+        #[test]
+        fn the_fetch_settings_warning_needs_an_unmapped_read_and_a_right_config() {
+            use super::super::{parse_branch_upstream, upstream_seen, upstream_warning};
+            use UpstreamSeen::{Tracked, Unconfirmed, Unmapped};
+            const S6: &str =
+                "new shows no upstream here because this clone's fetch settings don't include it on origin.";
+            const LOST: &str = "Couldn't set new's upstream to origin/new.";
+            for (seen, names, want) in [
+                (Unmapped, Some(true), Some(S6)),
+                (Unconfirmed, Some(true), None),
+                (Unmapped, Some(false), Some(LOST)),
+                (Unconfirmed, Some(false), Some(LOST)),
+                (Unmapped, None, None),
+                (Tracked, Some(true), None),
+                (Tracked, Some(false), None),
+            ] {
+                let row = format!("{seen:?} {names:?}");
+                assert_eq!(
+                    upstream_warning(seen, names, "origin", "new", None).as_deref(),
+                    want,
+                    "{row}"
+                );
+                let kept = upstream_warning(seen, names, "origin", "new", Some("w".into()));
+                let want_kept = want.map_or("w".to_string(), |s| format!("w {s}"));
+                assert_eq!(kept.as_deref(), Some(want_kept.as_str()), "{row}, kept");
+            }
+
+            let line = |stdout: &str| -> crate::error::AppResult<_> {
+                Ok(parse_branch_upstream(stdout, "refs/heads/new"))
+            };
+            let failed: crate::error::AppResult<_> = Err(AppError::Git {
+                code: 128,
+                stderr: "fatal: x".into(),
+            });
+            for (read, want) in [
+                (failed, Unconfirmed),
+                (Ok(None), Unconfirmed),
+                (line("refs/heads/new\0\0\0\0"), Unmapped),
+                (
+                    line("refs/heads/new\0refs/heads/new\0origin\0\0refs/remotes/origin/new"),
+                    Tracked,
+                ),
+                (
+                    line("refs/heads/new\0refs/heads/new\0origin\0[gone]\0refs/remotes/origin/new"),
+                    Unconfirmed,
+                ),
+                (
+                    line("refs/heads/new\0refs/heads/new\0upstream\0\0refs/remotes/upstream/new"),
+                    Unconfirmed,
+                ),
+            ] {
+                assert_eq!(upstream_seen(&read, "origin", "new"), want, "{read:?}");
+            }
+        }
+
+        /// The live arm of the proof: a missing row and a listed commit absent here both
+        /// read as not proven.
+        #[tokio::test]
+        async fn the_live_proof_needs_an_exact_row_and_a_local_commit() {
+            let f = fixture("rr-live").await;
+            assert_eq!(
+                live_pushed_tip(&f.repo, "origin", "nope").await,
+                None,
+                "no row"
+            );
+            let c2 = second_clone(&f).await;
+            commit(&c2, "ghost").await;
+            run(&c2, &["push", "-q", "origin", "old:refs/heads/ghost"]).await;
+            assert_eq!(
+                live_pushed_tip(&f.repo, "origin", "ghost").await,
+                None,
+                "absent here"
+            );
+            assert_eq!(
+                pushed_branch_contains(&f.repo, "origin", "ghost", &f.old).await,
+                (PushedCopy::Unknown, UpstreamSeen::Unconfirmed)
+            );
+            assert_eq!(
+                live_pushed_tip(&f.repo, "origin", "old").await,
+                Some(f.old.clone())
+            );
+        }
     }
 }

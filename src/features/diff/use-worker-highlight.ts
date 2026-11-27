@@ -1,4 +1,5 @@
 import { useEffect, useEffectEvent, useState } from "react";
+import { withBlankContextSpaces } from "@/lib/git/diff-split";
 import {
   djb2,
   type HighlightWorkRequest,
@@ -15,6 +16,12 @@ export type { WorkerAsts } from "./highlight-worker-shared";
 let worker: Worker | null = null;
 let workerUnavailable = false;
 let nextId = 1;
+
+// Module scope: the React Compiler can't lower an update of a module global
+// inside a hook, so the mint lives outside the compiled function.
+function mintRequestId(): number {
+  return nextId++;
+}
 
 // Per-request handlers, keyed by request id, so multiple mounted hook instances
 // share the one worker without leaking listeners: the single onmessage below
@@ -128,13 +135,15 @@ export function useWorkerHighlight(
     const w = getWorker();
     if (!w) return null; // unavailable → keeps interim paint
 
-    const id = nextId++;
+    const id = mintRequestId();
     const req: HighlightWorkRequest = {
       id,
       filePath: args.filePath,
       // `engaged` (checked by the caller) already gated on lang being non-null.
       lang: args.lang as string,
-      hunkText: args.text,
+      // The renderer's own input (createDiffFile), so the worker parses what the
+      // view draws and its side hashes match; the signature keys on the raw text.
+      hunkText: withBlankContextSpaces(args.text),
       content: args.content,
       tmGrammar: args.tmGrammar,
     };

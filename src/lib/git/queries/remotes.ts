@@ -1,5 +1,6 @@
 import {
   type MutationCache,
+  type Query,
   type QueryClient,
   useQuery,
   useQueryClient,
@@ -11,11 +12,15 @@ import {
 } from "@/lib/query-cache-times";
 import { COLD_START_NO_GH } from "@/lib/test-mode";
 import * as api from "../api";
+import { peekRepoIdentity } from "../repo-identity";
+import { repoKeys, useRepoIdentity } from "./core";
 import { useMutationCacheSnapshot, useRepoMutation } from "./internal";
 import {
   type PendingPublish,
+  PUBLISH_REPO_KEY,
   pendingMutationEntries,
   pendingPublishesFor,
+  publishHoldsBranch,
   publishRepoKey,
 } from "./pr-writes";
 import { recheckRunsAfterPush } from "./push-writes";
@@ -50,76 +55,169 @@ export function useRemotes(repo: string) {
   });
 }
 
+/** Matches the cached remotes of `repo`'s sibling worktrees: another checkout
+ *  whose repository identity is `repo`'s. Identities are peeked when it runs
+ *  (never resolved), and one this session never learned, on either side, counts
+ *  as a sibling, as does the raw-path fallback (repo-identity.ts: an identity
+ *  equal to its path is none): a missed one keeps a stale no-origin answer, an
+ *  extra one costs a local re-read. */
+function siblingRemotesOf(repo: string, identity: string | undefined) {
+  return (q: Query): boolean => {
+    const [root, path, kind] = q.queryKey;
+    if (root !== "repo" || path === repo || kind !== "remotes") return false;
+    const own = identity ?? peekRepoIdentity(repo);
+    if (own === undefined || own === repo || typeof path !== "string")
+      return true;
+    const theirs = peekRepoIdentity(path);
+    return theirs === undefined || theirs === path || theirs === own;
+  };
+}
+
+interface PublishArgs {
+  provider: "github" | "gitlab" | "bitbucket";
+  name: string;
+  isPrivate: boolean;
+  description: string;
+  homepage: string;
+  topics: string[];
+  /** Bitbucket only — the workspace the repo is created under. */
+  workspace?: string;
+}
+
+/** The branch a publish of `repo` pushes, from this checkout's cached status at
+ *  the press; null while that is unread or HEAD is detached. */
+function publishingBranch(queryClient: QueryClient, repo: string) {
+  const head = queryClient.getQueryData<
+    Awaited<ReturnType<typeof api.gitStatus>>
+  >(repoKeys.status(repo))?.branch;
+  return head && !head.detached && typeof head.name === "string"
+    ? head.name
+    : null;
+}
+
 /** Publishing pushes the repo's commits to the new remote, so it arms the delayed
  *  run recheck like a push. */
 export function usePublishRepo(repo: string) {
   const queryClient = useQueryClient();
-  return useRepoMutation(
+  const identity = useRepoIdentity(repo).data;
+  const siblingRemotes = siblingRemotesOf(repo, identity);
+  const publish = useRepoMutation(
     repo,
-    (args: {
-      provider: "github" | "gitlab" | "bitbucket";
-      name: string;
-      isPrivate: boolean;
-      description: string;
-      homepage: string;
-      topics: string[];
-      /** Bitbucket only — the workspace the repo is created under. */
-      workspace?: string;
-    }) =>
-      api.forgePublishRepo(
-        args.provider,
-        repo,
-        args.name,
-        args.isPrivate,
-        args.description,
-        args.homepage,
-        args.topics,
-        args.workspace,
-      ),
+    // `branch` only rides the variables, for the holds that read them.
+    async (args: PublishArgs & { branch: string | null }) => {
+      try {
+        return await api.forgePublishRepo(
+          args.provider,
+          repo,
+          args.name,
+          args.isPrivate,
+          args.description,
+          args.homepage,
+          args.topics,
+          args.workspace,
+        );
+      } finally {
+        // Every worktree of the repository shares origin, and a publish can fail
+        // after the remote is already added (before its push), so on either
+        // outcome a sibling worktree's cached remotes (and its Publish arm) drop
+        // their no-origin answer. This repo's own remotes ride useRepoMutation's
+        // settle-time subtree pass.
+        void queryClient.invalidateQueries({ predicate: siblingRemotes });
+      }
+    },
     {
       // Pinned: the publish and its repo-subtree invalidation close over `repo`, and
       // the dialog survives a repo switch — without the key the newly-live repo's
-      // controls would read the pending publish as busy.
-      identity: publishRepoKey(repo),
+      // controls would read the pending publish as busy. The identity element lets
+      // every worktree of the repository see the publish.
+      identity: publishRepoKey(repo, identity),
       onSuccess: () => recheckRunsAfterPush(queryClient, repo),
     },
   );
+  // The publishing checkout's branch is recorded at the press, so every
+  // worktree's rename, delete and archive holds follow it, not their own HEAD.
+  const mutateAsync = (args: PublishArgs) =>
+    publish.mutateAsync({
+      ...args,
+      branch: publishingBranch(queryClient, repo),
+    });
+  return { ...publish, mutateAsync };
 }
 
 const NO_PENDING_PUBLISHES: PendingPublish[] = [];
 
-/** The publishes of `repo` in flight, read from the mutation cache rather than
- *  the publish's observer: the identity pin idles the observer at a repo switch,
- *  and every Publish host (hidden tabs included) must read the same answer. */
+/** The publishes of the repository in flight, matched by checkout path or repo
+ *  identity, read from the mutation cache rather than the publish's observer: the
+ *  identity pin idles the observer at a repo switch, and every Publish host
+ *  (hidden tabs and sibling worktrees included) must read the same answer. */
 export function usePendingPublishes(repo: string): PendingPublish[] {
+  const identity = useRepoIdentity(repo).data;
   const select = useCallback(
     (cache: MutationCache) =>
       pendingPublishesFor(
         pendingMutationEntries(
-          cache.findAll({
-            mutationKey: publishRepoKey(repo),
-            status: "pending",
-          }),
+          cache.findAll({ mutationKey: PUBLISH_REPO_KEY, status: "pending" }),
         ),
         repo,
+        identity,
       ),
-    [repo],
+    [repo, identity],
   );
   return useMutationCacheSnapshot(select, NO_PENDING_PUBLISHES);
 }
 
-/** Fire-time twin of {@link usePendingPublishes}: whether `repo` has a publish in
- *  flight right now, for a submit a stale render could otherwise let through. */
+/** Fire-time twin of {@link usePendingPublishes}: the repository's first publish
+ *  in flight right now, for a press a stale render could otherwise let through.
+ *  `identity` defaults to the one this session already resolved for `repo`;
+ *  unresolved, it matches by checkout path alone. */
+export function activePublishOf(
+  queryClient: QueryClient,
+  repo: string,
+  identity?: string,
+): PendingPublish | null {
+  return activePublishesOf(queryClient, repo, identity)[0] ?? null;
+}
+
+/** Every publish of the repository in flight right now; see
+ *  {@link activePublishOf}. */
+function activePublishesOf(
+  queryClient: QueryClient,
+  repo: string,
+  identity?: string,
+): PendingPublish[] {
+  return pendingPublishesFor(
+    pendingMutationEntries(
+      queryClient
+        .getMutationCache()
+        .findAll({ mutationKey: PUBLISH_REPO_KEY, status: "pending" }),
+    ),
+    repo,
+    identity ?? peekRepoIdentity(repo),
+  );
+}
+
+/** Fire-time twin of {@link publishHoldsBranch}: whether a publish in flight
+ *  right now holds a rename, delete or archive of `branch`. */
+export function publishHoldsBranchNow(
+  queryClient: QueryClient,
+  repo: string,
+  branch: string | null,
+  currentName: string | null,
+): boolean {
+  return publishHoldsBranch(
+    activePublishesOf(queryClient, repo),
+    branch,
+    currentName,
+  );
+}
+
+/** Whether the repository has a publish in flight; see {@link activePublishOf}. */
 export function isPublishActive(
   queryClient: QueryClient,
   repo: string,
+  identity?: string,
 ): boolean {
-  return (
-    queryClient
-      .getMutationCache()
-      .findAll({ mutationKey: publishRepoKey(repo), status: "pending" })
-      .length > 0
-  );
+  return activePublishOf(queryClient, repo, identity) !== null;
 }
 
 /** Which providers this machine can publish to — drives the publish buttons for
@@ -164,7 +262,9 @@ export function useSetRemoteUrl(repo: string) {
     (args: { name: string; url: string }) =>
       api.gitRemoteSetUrl(repo, args.name, args.url),
     {
-      // Local git-config write — never park it offline.
+      // Local git-config write — never park it offline. Its whole-repo settle
+      // refreshes the forge status, which moves star history to a new origin's
+      // series.
       networkMode: "always",
     },
   );

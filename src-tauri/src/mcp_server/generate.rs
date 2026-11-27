@@ -1824,14 +1824,7 @@ impl GitDesktopMcp {
 
         let branches = crate::git::branches::git_branches(self.repo.clone())
             .await
-            .map(|bs| {
-                bs.into_iter()
-                    .map(|b| b.name)
-                    // App-internal agent-session branches don't belong in the
-                    // naming context (and could teach the model to mimic them).
-                    .filter(|n| !n.starts_with(super::SESSION_BRANCH_PREFIX))
-                    .collect::<Vec<_>>()
-            })
+            .map(|bs| naming_context_branches(bs.into_iter().map(|b| b.name)))
             .unwrap_or_default();
         let repo_instructions = self.repo_instructions().await?;
 
@@ -1848,6 +1841,16 @@ impl GitDesktopMcp {
             global_instructions: settings.global_instructions,
         }))
     }
+}
+
+/// The branch names a branch-name recipe shows the model. App-internal agent-session
+/// branches (any letter case) are dropped: they don't belong in the naming context and
+/// could teach the model to mimic them.
+fn naming_context_branches(names: impl IntoIterator<Item = String>) -> Vec<String> {
+    names
+        .into_iter()
+        .filter(|n| !crate::git::branches::is_session_branch_name(n))
+        .collect()
 }
 
 /// Render a [`Recipe`] as the single user [`PromptMessage`] an MCP prompt returns:
@@ -2260,6 +2263,12 @@ mod tests {
     use super::*;
 
     #[test]
+    fn naming_context_drops_session_branches_in_any_case() {
+        let names = ["GD/Session/x", "gd/session/y", "feature/a", "main"].map(String::from);
+        assert_eq!(naming_context_branches(names), ["feature/a", "main"]);
+    }
+
+    #[test]
     fn pr_candidates_use_the_github_probe_budget() {
         let source = include_str!("generate.rs").replace("\r\n", "\n");
         let start = source.find("\n    async fn gather_pr_candidates(").unwrap() + 1;
@@ -2467,6 +2476,7 @@ mod tests {
             added,
             deleted,
             is_binary,
+            binary_kind: None,
         }
     }
 
@@ -3710,7 +3720,7 @@ mod tests {
     // ---- branch-name committed-work fallback helpers ------------------------
 
     async fn git(repo: &str, args: &[&str]) -> String {
-        crate::git::runner::run_git_raw(Some(repo), args, crate::git::runner::DEFAULT_TIMEOUT)
+        crate::git::runner::run_git_raw(Some(repo), args, crate::git::runner::TEST_GIT_HANG_GUARD)
             .await
             .unwrap()
             .stdout_lossy()

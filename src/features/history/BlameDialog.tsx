@@ -6,7 +6,6 @@ import {
   useRef,
   useState,
 } from "react";
-import { toast } from "sonner";
 import { PathText } from "@/components/path-text";
 import { RelativeTime } from "@/components/relative-time";
 import { Button } from "@/components/ui/button";
@@ -34,7 +33,9 @@ import {
 } from "@/features/conversations/remote-section-state";
 import { diffLang } from "@/features/diff/diff-lang";
 import { HighlightedLine } from "@/features/diff/HighlightedLine";
+import { copyText } from "@/lib/clipboard";
 import { presentError } from "@/lib/error-summary";
+import { FULL_OID_RE } from "@/lib/git/oid";
 import { useBlame } from "@/lib/git/queries";
 import type { BlameLine } from "@/lib/git/types";
 import { createCardLatch } from "@/lib/hover-card-latch";
@@ -86,12 +87,18 @@ export function BlameDialog({
   const lines = blame.data ?? [];
   const name = path.split("/").pop() ?? path;
   const lang = diffLang(path);
-  // Abbreviate a full 40-hex sha to 7 chars; show branch/tag names verbatim.
-  const shortRev = rev
-    ? /^[0-9a-f]{40}$/i.test(rev)
-      ? rev.slice(0, 7)
-      : rev
-    : null;
+  // Abbreviate a full commit id to 7 chars; show branch/tag names verbatim.
+  const shortRev = (() => {
+    const r = rev ?? "";
+    switch (true) {
+      case r === "":
+        return null;
+      case FULL_OID_RE.test(r):
+        return r.slice(0, 7);
+      default:
+        return r;
+    }
+  })();
   // Native scroll container held in STATE (not a ref) so attaching it
   // re-renders and the child's virtualizer re-initializes with the real node —
   // a plain ref stays null at the virtualizer's mount effect, so
@@ -334,14 +341,7 @@ function BlameCommitCell({
             <Button
               variant="ghost"
               size="xs"
-              onClick={async () => {
-                try {
-                  await navigator.clipboard.writeText(line.hash);
-                  toast.success("Commit SHA copied");
-                } catch {
-                  toast.error("Could not copy to clipboard");
-                }
-              }}
+              onClick={() => copyText(line.hash, "Commit SHA copied")}
             >
               Copy SHA
             </Button>

@@ -11,7 +11,8 @@
 //   clearSelectedCommit, and both routes that write a commit's message into
 //   the commit box ask replacesMessageConfirm between the message read and the
 //   write;
-// - the frontend's UNDO_SHALLOW_BOUNDARY is byte-for-byte the backend's.
+// - the frontend's UNDO_SHALLOW_BOUNDARY, UNDO_MID_PICK, UNDO_MID_MERGE and
+//   UNDO_DETACHED_ROOT are byte-for-byte the backend's.
 // Every check reads its source whole and fails closed on anything it can't
 // find; each also runs against an in-memory mutated copy, so a green suite
 // proves the pin bites. Runs in CI's installless guards job: Node built-ins only.
@@ -299,18 +300,34 @@ function checkClearSelectedCommit(ui) {
     : [`clearSelectedCommit writes more than the selection: ${setters[0]}`];
 }
 
-/** The one string constant `name` declares in `src`, by the given lead. */
+/** The one string constant `src` declares after `lead`. Fails on a backslash:
+ *  the match reads raw source, so an escaped quote would cut the value short. */
 function constant(src, lead) {
   const found = [...src.matchAll(new RegExp(`${lead}\\s*"([^"]*)";`, "g"))];
   if (found.length !== 1)
     throw new Error(`expected one ${lead} declaration, found ${found.length}`);
+  if (found[0][1].includes("\\"))
+    throw new Error(
+      `${lead} holds a backslash: escape sequences aren't parsed`,
+    );
   return found[0][1];
 }
 
-function checkShallowTwin(rust, panel) {
-  const backend = constant(rust, "const UNDO_SHALLOW_BOUNDARY: &str =");
-  const frontend = constant(panel, "const UNDO_SHALLOW_BOUNDARY =");
-  if (backend === "") return ["the Rust UNDO_SHALLOW_BOUNDARY is empty"];
+/** The undo refusals the panel spells itself, each KEEP IN STEP with commit.rs. */
+const UNDO_TWINS = [
+  "UNDO_SHALLOW_BOUNDARY",
+  "UNDO_MID_PICK",
+  "UNDO_MID_MERGE",
+  "UNDO_DETACHED_ROOT",
+  "UNDO_UNRESOLVED",
+  "UNDO_ALREADY_PUSHED",
+  "UNDO_PUSHED_UNCHECKED",
+];
+
+function checkUndoTwin(rust, panel, name) {
+  const backend = constant(rust, `const ${name}: &str =`);
+  const frontend = constant(panel, `const ${name} =`);
+  if (backend === "") return [`the Rust ${name} is empty`];
   return Buffer.from(backend, "utf8").equals(Buffer.from(frontend, "utf8"))
     ? []
     : [`TS ${JSON.stringify(frontend)} != Rust ${JSON.stringify(backend)}`];
@@ -365,7 +382,7 @@ function checkDetailAmendArms(detail) {
   const at = detail.indexOf("Amend commit…");
   if (at < 0) return ["CommitDetailView has no Amend row"];
   const row = detail.slice(at, detail.indexOf("</DropdownMenuItem>", at));
-  return /case isHead:\s*return null;\s*case log\.data === undefined && refreshFailed\(log\):\s*return AMEND_HOLD_HINT\["log-unread"\];\s*case logTop === undefined:/.test(
+  return /if\s*\(\s*isHead\s*\)\s*return null;\s*if\s*\(\s*log\.data === undefined\s*&&\s*refreshFailed\(log\)\s*\)\s*return AMEND_HOLD_HINT\["log-unread"\];\s*if\s*\(\s*logTop === undefined\s*\|\|/.test(
     row,
   )
     ? []
@@ -526,6 +543,19 @@ function withoutBlock(src, anchor) {
   return src.slice(0, at) + src.slice(src.indexOf(block, at) + block.length);
 }
 
+/** {@link mutate} confined to the `if (anchor) { … }` block. */
+function mutateInBlock(src, anchor, snippet, replacement) {
+  const at = src.indexOf(`if (${anchor})`);
+  assert.ok(at >= 0, `control premise: ${anchor} present`);
+  const block = balanced(src, src.indexOf("{", at));
+  const start = src.indexOf(block, at);
+  return (
+    src.slice(0, start) +
+    mutate(block, snippet, replacement) +
+    src.slice(start + block.length)
+  );
+}
+
 test("headMoveAftermathKeys is the HEAD-move set; the commit set composes it", () => {
   const wt = read(WORKINGTREE);
   const core = read(CORE);
@@ -555,14 +585,23 @@ test("StatusLogSync re-reads the HEAD-move set through preMoveStale", () => {
     "control: the refresh-head-set block removed",
   );
   assert.notDeepEqual(
-    checkStatusLogSync(mutate(panel, "predicate: (q) =>", "_: (q) =>"), core),
+    checkStatusLogSync(
+      mutateInBlock(
+        panel,
+        'actions.has("refresh-head-set")',
+        "predicate: (q) =>",
+        "_: (q) =>",
+      ),
+      core,
+    ),
     [],
     "control: the predicate dropped",
   );
   assert.notDeepEqual(
     checkStatusLogSync(
-      mutate(
+      mutateInBlock(
         panel,
+        'actions.has("refresh-head-set")',
         "repoKeys.rewriteStatus(repoPath),",
         "repoKeys.log(repoPath),",
       ),
@@ -571,6 +610,199 @@ test("StatusLogSync re-reads the HEAD-move set through preMoveStale", () => {
     [],
     "control: the rewrite-status family swapped out",
   );
+  assert.notDeepEqual(
+    checkStatusLogSync(mutate(panel, "prevStatusAt,", "prevStatusAt: 0,"), core),
+    [],
+    "control: the head-set predicate fed another time",
+  );
+  assert.notDeepEqual(
+    checkStatusLogSync(
+      mutate(
+        panel,
+        "...headMoveAftermathKeys(repoPath),",
+        "...headMoveAftermathKeys(repoPath), repoKeys.log(repoPath),",
+      ),
+      core,
+    ),
+    [],
+    "control: a family added to the head set",
+  );
+});
+
+const REFS_STAMP = "src/lib/git/queries/refs-stamp.ts";
+const REF_SET =
+  '[repoKeys.branches(repoPath),repoKeys.rewriteStatus(repoPath),remoteBranchesOptions(repoPath).queryKey,repoKeys.unpushedCount(repoPath),["repo",repoPath,"compare"],["repo",repoPath,"divergence"],["repo",repoPath,"merge-preview"],["repo",repoPath,"local-pr-merge-states"],]';
+/** The on-remote verdict's invalidation: keyed under its sha, so it filters. */
+const ON_REMOTE =
+  'voidqueryClient.invalidateQueries({queryKey:["repo",repoPath,"commit"],predicate:(q)=>q.queryKey[4]==="on-remote"&&refStale(q),});';
+const flat = (s) => s.replace(/\s+/g, "");
+
+/** {@link mutate} confined to StatusLogSync's source. */
+function mutateInSync(panel, snippet, replacement) {
+  const at = panel.indexOf("export function StatusLogSync(");
+  const end = panel.indexOf("function undoMidOpOf(", at);
+  assert.ok(at >= 0 && end > at, "control premise: StatusLogSync located");
+  return (
+    panel.slice(0, at) +
+    mutate(panel.slice(at, end), snippet, replacement) +
+    panel.slice(end)
+  );
+}
+
+/** The refs-stamp and status-content arms of StatusLogSync; empty = pinned. */
+function checkRefSync(panel, stamp) {
+  const problems = [];
+  const body = blockAfter(
+    panel,
+    "export function StatusLogSync(",
+    "{",
+    ") {",
+  ).text;
+  if (!body.includes("useRefsStamp(repoPath)"))
+    problems.push("StatusLogSync doesn't observe useRefsStamp(repoPath)");
+  const order = [
+    "refresh-side-keys",
+    "refresh-head-set",
+    "refresh-ref-set",
+    "refresh-op-state",
+    "refresh-count",
+  ].map((a) => body.indexOf(`actions.has("${a}")`));
+  if (order.some((i, n) => i < 0 || (n > 0 && i <= order[n - 1])))
+    problems.push(`handler arms out of order: ${order}`);
+  const refAt = body.indexOf('actions.has("refresh-ref-set")');
+  if (refAt >= 0) {
+    const block = balanced(body, body.indexOf("{", refAt));
+    const list = block.includes("for (const key of")
+      ? flat(blockAfter(block, "for (const key of", "[").text)
+      : "(no key list)";
+    if (list !== REF_SET)
+      problems.push(`refresh-ref-set re-reads ${list}, not ${REF_SET}`);
+    // The cutoff is the stamp reading that SAW the move, so a read refreshed
+    // between the two stamp readings is re-read too.
+    if (
+      !/const refStale = \(q: Query\) =>\s*preMoveStale\(\{[^}]*prevStatusAt: stampAt,?\s*\}\);/.test(
+        block,
+      ) ||
+      !/invalidateQueries\(\{\s*queryKey: key,\s*predicate: refStale,?\s*\}\)/.test(
+        block,
+      )
+    )
+      problems.push("refresh-ref-set doesn't gate on preMoveStale fed stampAt");
+    if (!flat(block).includes(ON_REMOTE))
+      problems.push("refresh-ref-set doesn't re-read the on-remote verdicts");
+  }
+  const opAt = body.indexOf('actions.has("refresh-op-state")');
+  if (opAt >= 0) {
+    const block = balanced(body, body.indexOf("{", opAt))
+      .split("\n")
+      .filter((l) => !l.trim().startsWith("//"))
+      .join("\n");
+    if (
+      flat(block) !==
+      "{voidqueryClient.invalidateQueries({queryKey:repoKeys.opState(repoPath),});}"
+    )
+      problems.push(
+        "refresh-op-state must invalidate repoKeys.opState with no predicate or cancelRefetch",
+      );
+  }
+  if (
+    !flat(body).includes(
+      "},[headOid,log.dataUpdatedAt,status.dataUpdatedAt,stamp.dataUpdatedAt]);",
+    )
+  )
+    problems.push(
+      "the sync effect's deps aren't [headOid, log, status, stamp dataUpdatedAt]",
+    );
+  const opts = flat(stamp);
+  for (const need of [
+    "...repoStatusPoll,",
+    'networkMode:"always"asconst,',
+    "retry:falseasconst,",
+  ]) {
+    if (!opts.includes(need)) problems.push(`${REFS_STAMP} lacks ${need}`);
+  }
+  return problems;
+}
+
+test("StatusLogSync follows the refs stamp and status's content", () => {
+  const panel = read(PANEL);
+  const stamp = read(REFS_STAMP);
+  assert.deepEqual(checkRefSync(panel, stamp), []);
+  for (const [label, src] of [
+    [
+      "the stamp observer removed",
+      mutate(panel, "useRefsStamp(repoPath)", "useRefsStamp(otherPath)"),
+    ],
+    [
+      "the ref set fed a fixed time",
+      mutate(panel, "prevStatusAt: stampAt,", "prevStatusAt: 0,"),
+    ],
+    [
+      "a ref-set family dropped",
+      mutate(panel, "remoteBranchesOptions(repoPath).queryKey,"),
+    ],
+    [
+      "the merge-preview family dropped",
+      mutate(panel, '["repo", repoPath, "merge-preview"],'),
+    ],
+    [
+      "the on-remote verdicts dropped",
+      mutate(panel, 'q.queryKey[4] === "on-remote" && refStale(q)', "false"),
+    ],
+    [
+      "the on-remote verdicts re-read while fetching",
+      mutate(panel, 'q.queryKey[4] === "on-remote" && refStale(q)', 'q.queryKey[4] === "on-remote"'),
+    ],
+    [
+      "the compare prefix misspelled",
+      mutate(panel, '["repo", repoPath, "compare"],', '["repo", repoPath, "comparisons"],'),
+    ],
+    [
+      "the ref set fed the status time",
+      mutate(panel, "prevStatusAt: stampAt,", "prevStatusAt,"),
+    ],
+    [
+      "op state gated on preMoveStale",
+      mutateInSync(
+        panel,
+        "queryKey: repoKeys.opState(repoPath),",
+        "queryKey: repoKeys.opState(repoPath), predicate: () => true,",
+      ),
+    ],
+    [
+      "op state joins the in-flight read",
+      mutateInSync(
+        panel,
+        "queryKey: repoKeys.opState(repoPath),",
+        "queryKey: repoKeys.opState(repoPath), cancelRefetch: false,",
+      ),
+    ],
+    [
+      "the stamp dropped from the deps",
+      mutate(panel, "status.dataUpdatedAt, stamp.dataUpdatedAt]", "status.dataUpdatedAt]"),
+    ],
+    [
+      "the ref set moved after op state",
+      mutate(
+        mutate(panel, 'actions.has("refresh-ref-set")', 'actions.has("ref-set-moved")'),
+        'actions.has("refresh-count")',
+        'actions.has("refresh-ref-set")',
+      ),
+    ],
+  ]) {
+    assert.notDeepEqual(checkRefSync(src, stamp), [], `control: ${label}`);
+  }
+  for (const [label, snippet] of [
+    ["the status poll dropped", "...repoStatusPoll,"],
+    ["networkMode dropped", 'networkMode: "always" as const,'],
+    ["retry left on", "retry: false as const,"],
+  ]) {
+    assert.notDeepEqual(
+      checkRefSync(panel, mutate(stamp, snippet)),
+      [],
+      `control: ${label}`,
+    );
+  }
 });
 
 test("the records-parent key has one builder", () => {
@@ -596,7 +828,7 @@ test("the detail Amend row names a failed log read", () => {
   assert.deepEqual(checkDetailAmendArms(detail), []);
   assert.notDeepEqual(
     checkDetailAmendArms(
-      mutate(detail, "case log.data === undefined && refreshFailed(log):", ""),
+      mutate(detail, "if (log.data === undefined && refreshFailed(log))", ""),
     ),
     [],
     "control: the failed-log arm removed",
@@ -853,17 +1085,33 @@ test("amend and undo ask before replacing the commit box's message", () => {
   );
 });
 
-test("UNDO_SHALLOW_BOUNDARY matches commit.rs byte for byte", () => {
-  const rust = read(COMMIT_RS);
-  const panel = read(PANEL);
-  assert.deepEqual(checkShallowTwin(rust, panel), []);
-  const tsSentence = constant(panel, "const UNDO_SHALLOW_BOUNDARY =");
-  assert.notDeepEqual(
-    checkShallowTwin(
-      rust,
-      mutate(panel, `"${tsSentence}"`, `"${tsSentence.replace("—", "-")}"`),
-    ),
-    [],
-    "control: the TS sentence drifts",
+for (const name of UNDO_TWINS) {
+  test(`${name} matches commit.rs byte for byte`, () => {
+    const rust = read(COMMIT_RS);
+    const panel = read(PANEL);
+    assert.deepEqual(checkUndoTwin(rust, panel, name), []);
+    const tsSentence = constant(panel, `const ${name} =`);
+    assert.notDeepEqual(
+      checkUndoTwin(
+        rust,
+        mutate(panel, `"${tsSentence}"`, `"${tsSentence.replace(/[—;]/, "-")}"`),
+        name,
+      ),
+      [],
+      `control: the TS ${name} sentence drifts`,
+    );
+  });
+}
+
+test("constant() refuses a value holding an escape sequence", () => {
+  assert.throws(
+    () => constant('const X = "a\\";b";', "const X ="),
+    /const X = holds a backslash: escape sequences aren't parsed/,
   );
+  // Any backslash refuses, not just one before a quote.
+  assert.throws(
+    () => constant('const X = "a\\nb";', "const X ="),
+    /const X = holds a backslash: escape sequences aren't parsed/,
+  );
+  assert.equal(constant('const X = "plain";', "const X ="), "plain");
 });

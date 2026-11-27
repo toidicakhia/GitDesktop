@@ -1,4 +1,5 @@
-import type { DiffStatEntry } from "./types";
+import { formatBytes } from "../format-bytes.ts";
+import type { BlobSizes, DiffStatEntry } from "./types";
 
 /** Only \n delimits lines; JS's \r/U+2028/U+2029 breaks would miskey sections. */
 export const DIFF_SECTION_BOUNDARY = /(?<![^\n])(?=diff --git )/;
@@ -67,7 +68,11 @@ function unescapeCQuoted(body: string): string {
     for (const byte of encoder.encode(char)) bytes.push(byte);
     i += char.length;
   }
-  return new TextDecoder().decode(new Uint8Array(bytes));
+  // `ignoreBOM`: a leading U+FEFF is part of the name, and a prefix-less
+  // rename/copy name starts the buffer with it.
+  return new TextDecoder("utf-8", { ignoreBOM: true }).decode(
+    new Uint8Array(bytes),
+  );
 }
 
 /**
@@ -77,6 +82,11 @@ function unescapeCQuoted(body: string): string {
  * genuinely ends in a space survives.
  */
 function newFilePath(token: string): string | undefined {
+  return sideFilePath(token, "b/");
+}
+
+/** {@link newFilePath} for either side's prefix (`---` names take `a/`). */
+function sideFilePath(token: string, prefix: "a/" | "b/"): string | undefined {
   if (!token) return undefined;
   let path: string;
   if (token.startsWith('"')) {
@@ -86,7 +96,7 @@ function newFilePath(token: string): string | undefined {
   } else {
     path = token.split("\t")[0];
   }
-  return path.startsWith("b/") ? path.slice(2) : undefined;
+  return path.startsWith(prefix) ? path.slice(2) : undefined;
 }
 
 /**
@@ -209,7 +219,8 @@ export interface HeaderOnlyDiff {
 }
 
 const MODE_LINE = /^(old|new) mode ([0-7]{6})$/;
-const MOVE_LINE = /^(rename|copy) (from|to) (.+)$/;
+// `[^\n]`, never `.`: a path may hold "\r", U+2028 or U+2029, which `.` skips.
+const MOVE_LINE = /^(rename|copy) (from|to) ([^\n]+)$/;
 /** Header lines that carry no change of their own. */
 const QUIET_LINE =
   /^(?:index [0-9a-f]+\.\.[0-9a-f]+(?: [0-7]{6})?|(?:dis)?similarity index \d+%)$/;
@@ -352,6 +363,278 @@ export function sectionIsBinary(section: string): boolean {
   return section.includes("\nBinary files ");
 }
 
+/** A binary section's `index` ids. A null side is absent: git spells its id
+ *  as all zeros, at whatever width it abbreviates to. */
+export interface BinaryIndexOids {
+  old: string | null;
+  new: string | null;
+}
+
+/** QUIET_LINE's index arm with capture groups: the two must agree on what an
+ *  index line is. */
+const INDEX_LINE = /^index ([0-9a-f]+)\.\.([0-9a-f]+)(?: [0-7]{6})?$/;
+const ABSENT_ID = /^0+$/;
+
+/** The sections of `text` keyed to `path` itself. A local per-file diff's
+ *  literal pathspec also matches files under a same-named directory, and
+ *  their sections must never size, label or mode the row. */
+function ownSections(text: string, path: string): string[] {
+  return text
+    .split(DIFF_SECTION_BOUNDARY)
+    .filter((section) => sectionFilePath(section) === path);
+}
+
+/** The row's first binary section's lines, one trailing CR dropped from each.
+ *  A typechange pairs a text section with a binary one in a single text. */
+function binarySectionLines(text: string, path: string): string[] | null {
+  const section = ownSections(text, path).find(sectionIsBinary);
+  return section === undefined
+    ? null
+    : section.split("\n").map((line) => line.replace(/\r$/, ""));
+}
+
+/**
+ * The ids on a binary section's `index` line, or null when the text has no
+ * binary section or that section has no index line (forge-reconstructed
+ * patches carry none). A present id outside 4..64 hex is not git's (its
+ * shortest abbreviation is 4, its longest id 64), so the whole parse is null
+ * and no lookup is sent for it.
+ */
+export function binaryIndexOids(
+  text: string,
+  path: string,
+): BinaryIndexOids | null {
+  const lines = binarySectionLines(text, path);
+  if (lines === null) return null;
+  for (const line of lines) {
+    const ids = INDEX_LINE.exec(line);
+    if (!ids) continue;
+    const [old, next] = [ids[1], ids[2]].map((id) =>
+      ABSENT_ID.test(id) ? null : id,
+    );
+    for (const id of [old, next])
+      if (id !== null && (id.length < 4 || id.length > 64)) return null;
+    return { old, new: next };
+  }
+  return null;
+}
+
+/** A binary section's mode change in words (the MODE_CHANGE sentence), or
+ *  null without both mode lines. classifyHeaderOnlyDiff can't supply it: it
+ *  rejects any section carrying the binary marker. */
+export function parseModeChange(text: string, path: string): string | null {
+  const lines = binarySectionLines(text, path);
+  if (lines === null) return null;
+  const modes: { old?: string; new?: string } = {};
+  for (const line of lines) {
+    const mode = MODE_LINE.exec(line);
+    if (mode) modes[mode[1] as "old" | "new"] ??= mode[2];
+  }
+  if (modes.old === undefined || modes.new === undefined) return null;
+  return MODE_CHANGE[modeTransition(modes.old, modes.new)](
+    modes.old,
+    modes.new,
+  );
+}
+
+/** The binary placeholder's size line. `blank` reserves the line while sizes
+ *  load, and whenever a read failed or couldn't size a present side. */
+export type BinarySizeLine =
+  | { kind: "blank" }
+  | { kind: "same"; text: string; sr: string }
+  | { kind: "size"; text: string; sr: string }
+  | { kind: "pair"; sizes: string; delta: string; sr: string }
+  | { kind: "end"; label: string; size: string; sr: string };
+
+const BLANK_SIZE_LINE: BinarySizeLine = { kind: "blank" };
+
+const END_LABEL: Record<"new" | "deleted", string> = {
+  new: "New file",
+  deleted: "Deleted file",
+};
+
+const DELTA_WORD: Record<"larger" | "smaller", string> = {
+  larger: "larger",
+  smaller: "smaller",
+};
+
+/** An exact byte count for the screen-reader sentences, singular at 1. */
+function byteCount(n: number): string {
+  return `${n.toLocaleString()} ${n === 1 ? "byte" : "bytes"}`;
+}
+
+/** A present side's line when the other is absent. A typechange's sections
+ *  delete and create one path that exists on both sides, so it shows the size
+ *  alone, never a new or deleted claim. */
+function endLine(
+  end: "new" | "deleted",
+  size: number,
+  typechange: boolean,
+): BinarySizeLine {
+  if (typechange)
+    return { kind: "size", text: formatBytes(size), sr: `${byteCount(size)}.` };
+  return {
+    kind: "end",
+    label: END_LABEL[end],
+    size: formatBytes(size),
+    sr: `${END_LABEL[end]}, ${byteCount(size)}.`,
+  };
+}
+
+/** True when a FileDiff's text holds two sections of the row's own path: git
+ *  splits a file↔symlink typechange into a deletion and a creation of it. */
+export function isTypechangeDiff(text: string, path: string): boolean {
+  return ownSections(text, path).length > 1;
+}
+
+/** A typechange's two sections when exactly one is binary, in git's order. */
+export interface TypechangeHalves {
+  binary: string;
+  text: string;
+  binaryFirst: boolean;
+  /** Which end of the path the binary section holds. */
+  binaryEnd: "added" | "removed";
+}
+
+const FILE_END_LINE = /^(new|deleted) file mode [0-7]{6}$/;
+
+const BINARY_END: Record<"new" | "deleted", TypechangeHalves["binaryEnd"]> = {
+  new: "added",
+  deleted: "removed",
+};
+
+/**
+ * The binary and text halves of a file↔symlink typechange: exactly two of the
+ * path's own sections, exactly one of them binary, whose header names exactly
+ * one end (`new file mode` or `deleted file mode`). Any other shape is null,
+ * so the pane keeps its whole-file binary placeholder.
+ */
+export function typechangeHalves(
+  text: string,
+  path: string,
+): TypechangeHalves | null {
+  const sections = ownSections(text, path);
+  if (sections.length !== 2) return null;
+  const binaryAt = sections.findIndex(sectionIsBinary);
+  if (binaryAt === -1 || sectionIsBinary(sections[1 - binaryAt])) return null;
+  const binary = sections[binaryAt];
+  const ends = binary
+    .split("\n")
+    .flatMap((line) => FILE_END_LINE.exec(line.replace(/\r$/, ""))?.[1] ?? []);
+  if (ends.length !== 1) return null;
+  return {
+    binary,
+    text: sections[1 - binaryAt],
+    binaryFirst: binaryAt === 0,
+    binaryEnd: BINARY_END[ends[0] as "new" | "deleted"],
+  };
+}
+
+/** A size change's ratio, read once so the visible glyphs and the spoken
+ *  words can't disagree. `value` is already formatted. */
+type ChangeRatio =
+  | { kind: "multiplier"; value: string }
+  | { kind: "percent"; direction: "larger" | "smaller"; value: string }
+  | { kind: "tiny"; direction: "larger" | "smaller" };
+
+const RATIO_SIGN: Record<"larger" | "smaller", string> = {
+  larger: "+",
+  smaller: "−",
+};
+
+/** None over a 0-byte side, where a ratio is undefined; growth from 10x reads
+ *  as a multiplier; whole shrink percents round toward zero, so a file that
+ *  still exists never reads −100%. */
+function changeRatio(oldSize: number, newSize: number): ChangeRatio | null {
+  if (oldSize === 0 || newSize === 0) return null;
+  const ratio = newSize / oldSize;
+  if (ratio >= 10)
+    return { kind: "multiplier", value: Math.round(ratio).toLocaleString() };
+  const pct = ((newSize - oldSize) / oldSize) * 100;
+  const magnitude = Math.abs(pct);
+  const direction = pct > 0 ? "larger" : "smaller";
+  if (magnitude < 0.1) return { kind: "tiny", direction };
+  // A magnitude rounding to 1.0 takes the whole-percent spelling, as 1 does.
+  const tenths = magnitude.toFixed(1);
+  if (magnitude < 1 && tenths !== "1.0")
+    return { kind: "percent", direction, value: tenths };
+  const whole =
+    pct > 0 ? Math.round(magnitude) : Math.max(1, Math.trunc(magnitude));
+  return { kind: "percent", direction, value: `${whole}` };
+}
+
+/** The delta's visible parenthetical. */
+function ratioGlyphs(ratio: ChangeRatio | null): string {
+  if (ratio === null) return "";
+  switch (ratio.kind) {
+    case "multiplier":
+      return ` (${ratio.value}×)`;
+    case "tiny":
+      return " (<0.1%)";
+    case "percent":
+      return ` (${RATIO_SIGN[ratio.direction]}${ratio.value}%)`;
+  }
+}
+
+/** The same ratio as a spoken clause, words in place of the sign and glyphs. */
+function ratioWords(ratio: ChangeRatio | null): string {
+  if (ratio === null) return "";
+  switch (ratio.kind) {
+    case "multiplier":
+      return `, ${ratio.value} times larger`;
+    case "tiny":
+      return `, less than 0.1 percent ${ratio.direction}`;
+    case "percent":
+      return `, ${ratio.value} percent ${ratio.direction}`;
+  }
+}
+
+/**
+ * The size line for a binary diff. Claims render only from an answer that
+ * sized every present side: a pending or failed read (`sizes` undefined), a
+ * side the lookup couldn't size, or two absent sides all stay blank. Exact
+ * byte counts show when both sizes round to the same label, and always in
+ * the screen-reader sentence. `typechange` (`isTypechangeDiff`) sizes a
+ * lone side without the new or deleted label.
+ */
+export function binarySizeSummary(
+  oids: BinaryIndexOids,
+  sizes: BlobSizes | undefined,
+  typechange = false,
+): BinarySizeLine {
+  if (sizes === undefined) return BLANK_SIZE_LINE;
+  const { oldSize, newSize } = sizes;
+  if (oids.old === null && oids.new === null) return BLANK_SIZE_LINE;
+  if (oids.new === null)
+    return oldSize === null
+      ? BLANK_SIZE_LINE
+      : endLine("deleted", oldSize, typechange);
+  if (oids.old === null)
+    return newSize === null
+      ? BLANK_SIZE_LINE
+      : endLine("new", newSize, typechange);
+  if (oldSize === null || newSize === null) return BLANK_SIZE_LINE;
+  if (oldSize === newSize)
+    return {
+      kind: "same",
+      text: `Same size (${formatBytes(newSize)}), different contents`,
+      sr: `Same size, ${byteCount(newSize)}, different contents.`,
+    };
+  const word = DELTA_WORD[newSize > oldSize ? "larger" : "smaller"];
+  const change = Math.abs(newSize - oldSize);
+  const sizesText =
+    formatBytes(oldSize) === formatBytes(newSize)
+      ? `${oldSize.toLocaleString()} → ${newSize.toLocaleString()} bytes`
+      : `${formatBytes(oldSize)} → ${formatBytes(newSize)}`;
+  const ratio = changeRatio(oldSize, newSize);
+  return {
+    kind: "pair",
+    sizes: sizesText,
+    delta: `${formatBytes(change)} ${word}${ratioGlyphs(ratio)}`,
+    sr: `Size changed from ${byteCount(oldSize)} to ${byteCount(newSize)}, ${byteCount(change)} ${word}${ratioWords(ratio)}.`,
+  };
+}
+
 /** The paths of the rows the PR Files list may flag binary: forge counts 0/0
  *  (forges report 0/0 for binaries; nonzero counts mean a huge-text fallback
  *  marker or a count/diff skew) AND the row's section carries the marker.
@@ -414,14 +697,147 @@ export function diffSectionStats(diff: string): DiffStatEntry[] {
  * keyed by the new-file path, so each can be fed to the file diff viewer.
  *
  * A section whose path can't be keyed is dropped rather than passed through:
- * an unkeyable section has no file row to attach to.
+ * an unkeyable section has no file row to attach to. A binary creation joins
+ * its path's earlier section, so the size line sees the typechange; otherwise
+ * the later section wins, since the text viewer parses one section per file
+ * (a binary→symlink keeps its symlink text). `joinTypechanges` also joins a
+ * section to an earlier BINARY one, so a binary→symlink keeps both halves; it
+ * is opt-in, for hosts that draw both halves (the pull request views).
  */
-export function splitUnifiedDiff(diff: string): Map<string, string> {
+export function splitUnifiedDiff(
+  diff: string,
+  opts?: { joinTypechanges?: boolean },
+): Map<string, string> {
   const sections = new Map<string, string>();
   for (const part of diff.split(DIFF_SECTION_BOUNDARY)) {
     if (!part.trim()) continue;
     const path = sectionFilePath(part);
-    if (path) sections.set(path, part);
+    if (!path) continue;
+    const prev = sections.get(path);
+    const join =
+      prev !== undefined &&
+      (sectionIsBinary(part) ||
+        (opts?.joinTypechanges === true && sectionIsBinary(prev)));
+    sections.set(path, join ? prev + part : part);
   }
   return sections;
+}
+
+/** A section's decoded `rename from` / `copy from` path, read from its own
+ *  header; without one, its `--- a/<old>` name when that differs from the new
+ *  path (GitLab drops the rename lines when it withholds a body). Undefined for
+ *  any other section. */
+export function sectionOldPath(section: string): string | undefined {
+  const lines = section.split("\n");
+  const first = (lines[0] ?? "").replace(/\r$/, "");
+  if (!first.startsWith("diff --git ")) return undefined;
+  const header = first.slice("diff --git ".length);
+  for (const raw of lines.slice(1)) {
+    const line = raw.replace(/\r$/, "");
+    if (line.startsWith("--- ")) {
+      const old = sideFilePath(line.slice(4), "a/");
+      return old !== undefined && old !== sectionFilePath(section)
+        ? old
+        : undefined;
+    }
+    if (
+      line.startsWith("diff --git ") ||
+      line.startsWith("---") ||
+      line.startsWith("@@")
+    )
+      return undefined;
+    const move = MOVE_LINE.exec(line);
+    if (move && move[2] === "from") return movedSourcePath(move[3], header);
+  }
+  return undefined;
+}
+
+const PATCH_HUNK = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/;
+
+/**
+ * A diff text's lines, for every walk over its hunks. A final newline ends the
+ * last line rather than starting an empty one, so a hunk a byte cap cut short
+ * ends at the text's real end. Every other empty line stays: inside a hunk it
+ * is a blank context line written without its space (`diff.suppressBlankEmpty`).
+ */
+export function diffLines(text: string): string[] {
+  const lines = text.split("\n");
+  if (lines.at(-1) === "") lines.pop();
+  return lines;
+}
+
+/**
+ * A diff text with each blank context line's leading space restored: inside a
+ * hunk that still owes lines (bounded like {@link patchLines}), a row that is
+ * empty or only "\r" becomes " " or " \r". The diff renderer refuses a CRLF
+ * patch's bare "\r" row, so its input takes this; the hunk walks read the text
+ * as it came. Returns `text` itself when no row changes.
+ */
+export function withBlankContextSpaces(text: string): string {
+  const lines = diffLines(text);
+  let oldLeft = 0;
+  let newLeft = 0;
+  let changed = false;
+  for (let i = 0; i < lines.length; i++) {
+    const l = lines[i];
+    if (oldLeft <= 0 && newLeft <= 0) {
+      const m = PATCH_HUNK.exec(l);
+      if (m) {
+        oldLeft = m[2] === undefined ? 1 : Number(m[2]);
+        newLeft = m[4] === undefined ? 1 : Number(m[4]);
+      }
+      continue;
+    }
+    if (l.startsWith("\\")) continue;
+    if (l === "" || l === "\r") {
+      lines[i] = ` ${l}`;
+      changed = true;
+    }
+    if (!l.startsWith("+")) oldLeft--;
+    if (!l.startsWith("-")) newLeft--;
+  }
+  if (!changed) return text;
+  const joined = lines.join("\n");
+  return text.endsWith("\n") ? `${joined}\n` : joined;
+}
+
+/**
+ * The line numbers each side of a section's hunks draws, each hunk bounded by
+ * its header's counts (an omitted count is 1), so a second file's header in a
+ * joined section is never read as a line. Every hunk-line walk agrees with it
+ * (scripts/diff-split.test.mjs pins that).
+ */
+export function patchLines(section: string): {
+  old: ReadonlySet<number>;
+  new: ReadonlySet<number>;
+} {
+  const oldSide = new Set<number>();
+  const newSide = new Set<number>();
+  let oldLeft = 0;
+  let newLeft = 0;
+  let oldLine = 0;
+  let newLine = 0;
+  for (const l of diffLines(section)) {
+    if (oldLeft <= 0 && newLeft <= 0) {
+      const m = PATCH_HUNK.exec(l);
+      if (m) {
+        oldLine = Number(m[1]);
+        oldLeft = m[2] === undefined ? 1 : Number(m[2]);
+        newLine = Number(m[3]);
+        newLeft = m[4] === undefined ? 1 : Number(m[4]);
+      }
+      continue;
+    }
+    if (l.startsWith("\\")) continue;
+    if (!l.startsWith("+")) {
+      if (oldLeft > 0) oldSide.add(oldLine);
+      oldLine++;
+      oldLeft--;
+      if (l.startsWith("-")) continue;
+    }
+    if (newLeft > 0) newSide.add(newLine);
+    newLine++;
+    newLeft--;
+  }
+  return { old: oldSide, new: newSide };
 }

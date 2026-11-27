@@ -114,6 +114,24 @@ pub async fn list_prs(
         .await
 }
 
+/// [`list_prs`] plus whether the read stopped at its page cap.
+pub async fn list_prs_page(
+    repo_path: &str,
+    state: &str,
+    limit: Option<u32>,
+    lens: Option<String>,
+    filter: Option<crate::forge::model::RemoteListFilter>,
+) -> AppResult<(Vec<crate::github::pr::PrInfo>, bool)> {
+    crate::github::pr::gh_pr_list_page(
+        repo_path.to_string(),
+        state.to_string(),
+        limit,
+        lens,
+        filter,
+    )
+    .await
+}
+
 /// The viewer's own review state across the PR list, for the review-state grouping.
 pub async fn pr_review_state(
     repo_path: &str,
@@ -289,9 +307,11 @@ pub async fn poll_prs(repo_path: &str) -> AppResult<Vec<crate::github::pr::PrPol
 
 // ── Merge requests (write) ───────────────────────────────────────────────────
 //
-// Thin delegates to the gh-backed PR mutations. Merge has no delegate here —
-// `forge_pr_merge` dispatches straight to `gh_pr_merge`.
+// Thin delegates to the gh-backed PR mutations. Neither the merge nor its
+// default-message read has a delegate here: `forge_pr_merge` and
+// `forge_pr_merge_message_defaults` dispatch straight to `github::pr`.
 
+/// Without images the REST edit runs unchanged; with them, `gh pr edit --attach`.
 pub async fn edit_pr(
     repo_path: &str,
     number: u64,
@@ -299,14 +319,28 @@ pub async fn edit_pr(
     body: &str,
     lens: Option<String>,
     base: Option<&str>,
-) -> AppResult<()> {
-    crate::github::pr::gh_pr_edit(
+    staged: Option<crate::attachments::StagedRefs>,
+) -> AppResult<crate::attachments::EditOutcome> {
+    let Some(staged) = staged else {
+        crate::github::pr::gh_pr_edit(
+            repo_path.to_string(),
+            number,
+            title.to_string(),
+            body.to_string(),
+            lens,
+            base.map(str::to_string),
+        )
+        .await?;
+        return Ok(Default::default());
+    };
+    crate::github::pr::gh_pr_edit_attached(
         repo_path.to_string(),
         number,
         title.to_string(),
         body.to_string(),
         lens,
         base.map(str::to_string),
+        staged,
     )
     .await
 }
@@ -324,8 +358,16 @@ pub async fn comment_pr(
     number: u64,
     body: &str,
     lens: Option<String>,
-) -> AppResult<()> {
-    crate::github::pr::gh_pr_comment(repo_path.to_string(), number, body.to_string(), lens).await
+    staged: Option<crate::attachments::StagedRefs>,
+) -> AppResult<crate::attachments::CommentOutcome> {
+    crate::github::pr::gh_pr_comment(
+        repo_path.to_string(),
+        number,
+        body.to_string(),
+        lens,
+        staged,
+    )
+    .await
 }
 
 /// Edit a conversation comment's body. GitHub's `updateIssueComment` mutation
@@ -409,9 +451,9 @@ pub async fn run_page(
     repo_path: &str,
     limit: u32,
     page: u32,
-    branch: Option<String>,
+    filters: crate::github::actions::RunFilters,
 ) -> AppResult<crate::github::actions::CiRunPage> {
-    crate::github::actions::gh_run_page(repo_path.to_string(), limit, page, branch).await
+    crate::github::actions::gh_run_page(repo_path.to_string(), limit, page, filters).await
 }
 
 pub async fn view_run(
@@ -501,6 +543,7 @@ pub async fn create_release(
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn edit_release(
     repo_path: &str,
     tag: &str,
@@ -509,6 +552,7 @@ pub async fn edit_release(
     prerelease: bool,
     draft: bool,
     latest: Option<bool>,
+    clear_notes: bool,
 ) -> AppResult<()> {
     crate::github::release::gh_release_edit(
         repo_path.to_string(),
@@ -518,6 +562,7 @@ pub async fn edit_release(
         prerelease,
         draft,
         latest,
+        clear_notes,
     )
     .await
 }
@@ -555,38 +600,62 @@ pub async fn comment_issue(
     number: u64,
     body: &str,
     lens: Option<String>,
-) -> AppResult<()> {
-    crate::github::issue::gh_issue_comment(repo_path.to_string(), number, body.to_string(), lens)
-        .await
+    staged: Option<crate::attachments::StagedRefs>,
+) -> AppResult<crate::attachments::CommentOutcome> {
+    crate::github::issue::gh_issue_comment(
+        repo_path.to_string(),
+        number,
+        body.to_string(),
+        lens,
+        staged,
+    )
+    .await
 }
 
 pub async fn close_issue(
     repo_path: &str,
     number: u64,
-    reason: &str,
+    reason: super::CloseReason,
     lens: Option<String>,
-) -> AppResult<()> {
-    crate::github::issue::gh_issue_close(repo_path.to_string(), number, reason.to_string(), lens)
-        .await
+) -> AppResult<super::IssueCloseOutcome> {
+    crate::github::issue::gh_issue_close(repo_path.to_string(), number, reason, lens).await
 }
 
-pub async fn reopen_issue(repo_path: &str, number: u64, lens: Option<String>) -> AppResult<()> {
+pub async fn reopen_issue(
+    repo_path: &str,
+    number: u64,
+    lens: Option<String>,
+) -> AppResult<super::IssueReopenOutcome> {
     crate::github::issue::gh_issue_reopen(repo_path.to_string(), number, lens).await
 }
 
+/// Without images the REST edit runs unchanged; with them, `gh issue edit --attach`.
 pub async fn edit_issue(
     repo_path: &str,
     number: u64,
     title: &str,
     body: &str,
     lens: Option<String>,
-) -> AppResult<()> {
-    crate::github::issue::gh_issue_edit(
+    staged: Option<crate::attachments::StagedRefs>,
+) -> AppResult<crate::attachments::EditOutcome> {
+    let Some(staged) = staged else {
+        crate::github::issue::gh_issue_edit(
+            repo_path.to_string(),
+            number,
+            title.to_string(),
+            body.to_string(),
+            lens,
+        )
+        .await?;
+        return Ok(Default::default());
+    };
+    crate::github::issue::gh_issue_edit_attached(
         repo_path.to_string(),
         number,
         title.to_string(),
         body.to_string(),
         lens,
+        staged,
     )
     .await
 }
@@ -659,6 +728,7 @@ pub async fn repo_visibility(repo_path: &str) -> AppResult<crate::forge::RepoVis
 }
 
 pub async fn publish_repo(
+    state: &crate::state::AppState,
     repo_path: &str,
     name: &str,
     private: bool,
@@ -667,6 +737,7 @@ pub async fn publish_repo(
     topics: Vec<String>,
 ) -> AppResult<String> {
     crate::github::pr::gh_publish_repo(
+        state,
         repo_path.to_string(),
         name.to_string(),
         private,
@@ -742,21 +813,29 @@ pub async fn repo_labels(
 pub async fn assignable_users(
     repo_path: &str,
     lens: Option<String>,
-) -> AppResult<Vec<crate::forge::model::ForgeUserRef>> {
+) -> AppResult<crate::forge::model::ForgeUserList> {
+    let (logins, truncated) =
+        crate::github::issue::gh_assignable_users(repo_path.to_string(), lens).await?;
+    Ok(assignable_list_from(logins, truncated))
+}
+
+/// Excludes nobody: the viewer stays assignable.
+fn assignable_list_from(
+    logins: Vec<String>,
+    truncated: bool,
+) -> crate::forge::model::ForgeUserList {
     // GitHub carries no avatar in the assignees endpoint; the picker derives it
     // from the login (id), so leave `avatar_url` empty and let the frontend fill it.
-    Ok(
-        crate::github::issue::gh_assignable_users(repo_path.to_string(), lens)
-            .await?
-            .into_iter()
-            .map(|l| crate::forge::model::ForgeUserRef {
-                id: l.clone(),
-                label: l,
-                avatar_url: String::new(),
-                is_bot: false,
-            })
-            .collect(),
-    )
+    let refs = logins
+        .into_iter()
+        .map(|l| crate::forge::model::ForgeUserRef {
+            id: l.clone(),
+            label: l,
+            avatar_url: String::new(),
+            is_bot: false,
+        })
+        .collect();
+    crate::forge::model::ForgeUserList::build(refs, "", truncated, crate::forge::USER_LIST_CEILING)
 }
 
 pub async fn set_pr_reviewers(
@@ -772,7 +851,7 @@ pub async fn reviewer_candidates(
     repo_path: &str,
     number: Option<u64>,
     lens: Option<&str>,
-) -> AppResult<Vec<crate::forge::model::ForgeUserRef>> {
+) -> AppResult<crate::forge::model::ForgeUserList> {
     crate::github::pr::reviewer_candidates(repo_path, number, lens).await
 }
 
@@ -801,10 +880,13 @@ pub async fn set_issue_assignees(
         .await
 }
 
-/// Create an issue — delegates to the gh-backed REST create with the full GitHub
-/// field set (labels/assignees/milestone/org issue type). (PR create has no delegate
-/// here: `forge_pr_create`'s GitHub arm calls `gh_pr_create_core` directly, since the
-/// push needs an `AppState`, like `forge_pr_merge`.)
+/// Create an issue. Without images the REST create runs unchanged with the full GitHub
+/// field set; with them, `gh issue create --attach`, then up to two follow-up calls for
+/// assignees, milestone, type, and the labels when one contains a comma, quote or line
+/// break.
+/// (PR create has no delegate here:
+/// `forge_pr_create`'s GitHub arm calls `gh_pr_create_core`, since the push needs an
+/// `AppState`.)
 #[allow(clippy::too_many_arguments)]
 pub async fn create_issue(
     repo_path: &str,
@@ -815,8 +897,23 @@ pub async fn create_issue(
     milestone: Option<u64>,
     issue_type: Option<String>,
     lens: Option<String>,
-) -> AppResult<crate::github::pr::PrRef> {
-    crate::github::issue::gh_issue_create(
+    staged: Option<crate::attachments::StagedRefs>,
+) -> AppResult<crate::attachments::PrCreateOutcome> {
+    let Some(staged) = staged else {
+        let pr = crate::github::issue::gh_issue_create(
+            repo_path.to_string(),
+            title.to_string(),
+            body.to_string(),
+            labels,
+            assignees,
+            milestone,
+            issue_type,
+            lens,
+        )
+        .await?;
+        return Ok(crate::attachments::created_outcome(pr, None, Vec::new(), Ok(())).await);
+    };
+    crate::github::issue::gh_issue_create_attached(
         repo_path.to_string(),
         title.to_string(),
         body.to_string(),
@@ -825,6 +922,7 @@ pub async fn create_issue(
         milestone,
         issue_type,
         lens,
+        staged,
     )
     .await
 }
@@ -1104,6 +1202,9 @@ pub async fn fork_repo(owner: &str, name: &str) -> AppResult<ForgeForkResult> {
     let source = format!("{owner}/{name}");
     let result = run_gh(None, &fork_args(&source), GH_NETWORK_TIMEOUT).await;
     invalidate_repo_meta_after(&source, &result);
+    let result = result.map_err(|e| {
+        crate::forge::timed_out_write(e, "GitHub", crate::forge::LandedWrite::Created("fork"))
+    });
     result?;
     // The fork owner is the signed-in user.
     let login = gh_viewer_login_fresh().await?;
@@ -1224,6 +1325,9 @@ pub async fn star_repo(owner: &str, name: &str, star: bool) -> AppResult<()> {
     let method = if star { "PUT" } else { "DELETE" };
     let result = run_gh(None, &["api", "--method", method, &endpoint], GH_NETWORK_TIMEOUT).await;
     invalidate_repo_meta_after(&format!("{owner}/{name}"), &result);
+    let result = result.map_err(|e| {
+        crate::forge::timed_out_write(e, "GitHub", crate::forge::LandedWrite::Changed)
+    });
     result?;
     Ok(())
 }
@@ -1346,12 +1450,18 @@ pub async fn fork_activity(repo_path: &str) -> AppResult<ForgeForkActivity> {
     })
 }
 
+/// GitHub's cross-fork basehead, `{base}...{owner}%3A{branch}`. Branch names ride
+/// unencoded (the capture is greedy and a ref can never contain `..`), but the
+/// colon is `%3A`: `gh api` rewrites `:owner`/`:repo`/`:branch` at a word
+/// boundary anywhere in the path, so a branch like `repo-fix` would change.
+fn fork_compare_basehead(fork_owner: &str, base_branch: &str, fork_branch: &str) -> String {
+    format!("{base_branch}...{fork_owner}%3A{fork_branch}")
+}
+
 /// How far `fork_owner`'s `fork_branch` has diverged from this repo's `base_branch`.
-/// The `{base}...{owner}:{branch}` basehead is GitHub's cross-fork compare form;
-/// branch names ride unencoded (the capture is greedy and a ref can never contain
-/// `..`, so slashed names stay unambiguous), and `per_page=1` trims the commits array
-/// while `ahead_by`/`behind_by` remain exact totals. Callers validate both branch
-/// names and the fork slug first (`forge::forge_fork_divergence`).
+/// `per_page=1` trims the commits array while `ahead_by`/`behind_by` remain exact
+/// totals. Callers validate both branch names and the fork slug first
+/// (`forge::forge_fork_divergence`).
 pub async fn fork_divergence(
     repo_path: &str,
     fork_owner: &str,
@@ -1359,8 +1469,8 @@ pub async fn fork_divergence(
     fork_branch: &str,
 ) -> AppResult<ForgeForkDivergence> {
     let slug = crate::github::gh_origin_slug(repo_path).await?;
-    let endpoint =
-        format!("repos/{slug}/compare/{base_branch}...{fork_owner}:{fork_branch}?per_page=1");
+    let basehead = fork_compare_basehead(fork_owner, base_branch, fork_branch);
+    let endpoint = format!("repos/{slug}/compare/{basehead}?per_page=1");
     let out = run_gh(Some(repo_path), &["api", &endpoint], GH_TIMEOUT).await?;
     let compare: Value = serde_json::from_str(&out.stdout_lossy()).map_err(|e| {
         gh_unreadable(
@@ -1388,6 +1498,31 @@ mod tests {
     use crate::github::test_support::{
         gh_output, ANSWERED_STDERR, HELD_REST_STDERR, NOT_FOUND_STDERR,
     };
+
+    #[test]
+    fn forge_user_list_github_assignable_keeps_every_login() {
+        let list = assignable_list_from(vec!["me".into(), "amy".into()], false);
+        let ids: Vec<&str> = list.users.iter().map(|u| u.id.as_str()).collect();
+        assert_eq!(ids, ["amy", "me"], "the viewer stays assignable; sorted");
+        assert!(!list.truncated);
+        assert_eq!(list.ceiling, crate::forge::USER_LIST_CEILING);
+        assert!(assignable_list_from(vec!["a".into()], true).truncated);
+    }
+
+    /// Fork branches `gh api`'s legacy `:owner`/`:repo`/`:branch` rewrite would
+    /// replace after a literal colon, plus an ordinary name.
+    #[test]
+    fn fork_compare_basehead_encodes_the_owner_colon() {
+        for branch in ["repo-fix", "owner", "branch-x", "repo/x", "feature"] {
+            let basehead = fork_compare_basehead("contrib", "main", branch);
+            assert_eq!(basehead, format!("main...contrib%3A{branch}"), "{branch}");
+            assert!(
+                !basehead.contains(':'),
+                "a literal colon reached {basehead}"
+            );
+        }
+    }
+
     #[test]
     fn graphql_reset_maps_to_neutral_status_wire() {
         let gh = GhStatus {

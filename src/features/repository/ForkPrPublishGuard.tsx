@@ -27,8 +27,10 @@ import {
   refuseWhileOffline,
   useOfflineHold,
 } from "@/lib/offline-writes";
-import { refuseIfSwitched } from "@/lib/stores/notifications";
+import { prRef } from "@/lib/pulls/pr-state";
+import { landedIn, refuseIfSwitched } from "@/lib/stores/notifications";
 import { toastError } from "@/lib/toast";
+import { refuseWhilePublishing } from "./PublishPendingBanner";
 
 /**
  * Shown when the branch being published is a local copy of a fork PR's head:
@@ -107,7 +109,13 @@ export function ForkPrPublishGuard({
   // normal push error. The push mutation invalidates the whole repo subtree,
   // which is where the PR list and details live.
   async function pushToFork() {
-    if (!match || refuseWhileOffline() || switchedAway() || pushRunning())
+    if (
+      !match ||
+      refuseWhileOffline() ||
+      switchedAway() ||
+      pushRunning() ||
+      refuseWhilePublishing(queryClient, repoPath)
+    )
       return;
     setEnsuring(true);
     let remote: string;
@@ -125,7 +133,14 @@ export function ForkPrPublishGuard({
     setEnsuring(false);
     // Again below the remote setup, an await the connection can drop, the user
     // can switch repositories, and another push can start during.
-    if (refuseWhileOffline() || switchedAway() || pushRunning()) return;
+    if (
+      refuseWhileOffline() ||
+      switchedAway() ||
+      pushRunning() ||
+      refuseWhilePublishing(queryClient, repoPath)
+    )
+      return;
+    const pushedIn = repoPath;
     try {
       await push.mutateAsync({
         setUpstream: false,
@@ -133,7 +148,10 @@ export function ForkPrPublishGuard({
         remote,
         remoteBranch: match.headRefName,
       });
-      toast.success(`Pushed ${commits} to ${slug}:${match.headRefName}.`);
+      const { away } = landedIn(pushedIn);
+      toast.success(
+        `Pushed ${commits} to ${slug}:${match.headRefName}${away}.`,
+      );
       onClose();
     } catch (e) {
       toastError(e);
@@ -167,7 +185,7 @@ export function ForkPrPublishGuard({
               className="cursor-pointer underline underline-offset-3 hover:text-foreground"
               onClick={() => match && openUrl(match.url).catch(toastError)}
             >
-              PR #{match?.number} — {match?.title}
+              PR {match ? prRef("github", match.number) : "#"} — {match?.title}
             </button>{" "}
             — from <span className="font-mono">{slug}</span>. Publishing to{" "}
             <span className="font-mono">{destination}</span> creates a separate

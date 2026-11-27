@@ -10,6 +10,7 @@ import {
   useRef,
 } from "react";
 import { ListRowSkeletons } from "@/components/list-row-skeleton";
+import { MENU_HELD_ROW_CLASS } from "@/components/menu-held-row";
 import { Button } from "@/components/ui/button";
 import {
   DropdownMenu,
@@ -20,8 +21,9 @@ import {
 import { Input } from "@/components/ui/input";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { ForgeNotReady } from "@/features/repository/ForgeNotReady";
+import { focusIsLost } from "@/lib/focus-lost";
 import { cn } from "@/lib/utils";
-import { LoadMoreRow } from "./LoadMoreRow";
+import { ListCapNote, LoadMoreRow } from "./LoadMoreRow";
 import {
   DEGRADED_ACTION_CLASS,
   type ListNoticeCause,
@@ -219,6 +221,28 @@ export function DegradedListNotice(props: {
   );
 }
 
+/** The state segments a panel offers: values in order, a label per value, and
+ *  the segment group's accessible name. */
+export interface StateOptions<S extends string> {
+  values: readonly S[];
+  labels: Record<S, string>;
+  groupLabel: string;
+}
+
+/** The issue panels' Open | Closed pair. Read through a cast to the caller's S,
+ *  which is sound only while every caller omitting `stateOptions` has an S of
+ *  exactly "open" | "closed" (today IssuesPanel alone). */
+const OPEN_CLOSED_OPTIONS: StateOptions<"open" | "closed"> = {
+  values: ["open", "closed"],
+  labels: { open: "Open", closed: "Closed" },
+  groupLabel: "Issue state",
+};
+
+/** Hides the New button's label below the header's 277px content width (the
+ *  288px sidebar floor), where three state segments plus New and the filter
+ *  button overflow one line. CSS-only, so the button and its focus persist. */
+const NEW_ICON_ONLY = "@max-[277px]/gd-prhead:*:data-[slot=new-label]:hidden";
+
 /**
  * The master-detail list scaffold shared by the PR and issue panels: a state
  * tab toolbar + New menu + filter slot, a search input, and a Local / GitHub
@@ -226,13 +250,22 @@ export function DegradedListNotice(props: {
  * (and thus the `data-row` keys arrow-key nav depends on) is baked in here; each
  * panel supplies only the inner row content via render props.
  */
-export function ConversationListPanel<L, R, J = never, P = never>(props: {
+export function ConversationListPanel<
+  L,
+  R,
+  S extends string,
+  J = never,
+  P = never,
+>(props: {
   repoPath: string;
   /** ForgeNotReady's `feature` (e.g. "pull requests"). */
   feature: string;
   // toolbar
-  stateFilter: "open" | "closed";
-  onStateFilter: (s: "open" | "closed") => void;
+  stateFilter: S;
+  onStateFilter: (s: S) => void;
+  /** Opt-in state segments. Omitted, the issue panels' Open | Closed pair
+   *  renders. More than two compacts the New button on a narrow sidebar. */
+  stateOptions?: StateOptions<S>;
   newMenu: NewMenuConfig;
   filterSlot: ReactNode;
   /** Extra list controls, rendered at the right of the SEARCH row rather than
@@ -415,12 +448,22 @@ export function ConversationListPanel<L, R, J = never, P = never>(props: {
   loadingMore?: boolean;
   /** How many remote items are currently loaded (shown in the row). */
   remoteCount?: number;
+  /** The settled remote read stopped at its provider's horizon: a static note
+   *  takes the Load more row's slot whatever `hasMore` says, since another page
+   *  would re-read the same horizon. */
+  remoteCapped?: boolean;
   /** Create dialogs etc. rendered after the list. */
   children?: ReactNode;
+  /** The detail pane's item key: `detailKeyOf` of RepositoryView's deferred
+   *  selection (null = nothing shown). When it turns null with focus lost, the
+   *  list host takes focus; omitted, the list takes none when its detail closes
+   *  (a Retry's rescue still lands on the same host). */
+  detailKey?: string | null;
 }) {
   const {
     stateFilter,
     onStateFilter,
+    stateOptions = OPEN_CLOSED_OPTIONS as unknown as StateOptions<S>,
     newMenu,
     filterSlot,
     toolbarActions,
@@ -481,7 +524,9 @@ export function ConversationListPanel<L, R, J = never, P = never>(props: {
     onLoadMore,
     loadingMore,
     remoteCount,
+    remoteCapped,
     children,
+    detailKey,
   } = props;
 
   const remoteRow = (item: R) => (
@@ -544,10 +589,14 @@ export function ConversationListPanel<L, R, J = never, P = never>(props: {
   // section saying it has no open pull requests directly under a strip that is
   // creating one is a flat contradiction. The FILTERED variant is unaffected —
   // "none match the filter" stays true beside a status strip.
+  // The empty copy names the tab's LABEL, never its wire value ("unmerged" is
+  // labelled Closed).
+  const stateWord = stateOptions.labels[stateFilter].toLowerCase();
+  const compactNew = stateOptions.values.length > 2;
   const remoteEmptyCopy = (() => {
     if (stateRemote.length > 0) return `No ${remoteNoun} match the filter.`;
     if (pinnedBody != null && pinnedBody.length > 0) return null;
-    return `No ${stateFilter} ${remoteNoun}.`;
+    return `No ${stateWord} ${remoteNoun}.`;
   })();
 
   // Keyed on the DRAWN rows, the same set the caller's arrow-key registry walks.
@@ -583,6 +632,27 @@ export function ConversationListPanel<L, R, J = never, P = never>(props: {
     !remoteCollapsed &&
       (remoteState === "not-ready" || remoteState === "error"),
   );
+  // Closing the detail unmounts whatever held focus there; the list is where
+  // the keyboard continues. Runs in the commit that unmounts it (the key is the
+  // deferred one the pane renders from), and takes only focus that was lost.
+  // A clear made while the tab is hidden is seen on its next show (layout
+  // effects replay then), so the list takes lost focus at that landing.
+  const listHost = useRef<HTMLDivElement | null>(null);
+  const { hostRef: rescueHostRef } = remoteRescue;
+  const setListHost = useCallback(
+    (node: HTMLDivElement | null) => {
+      listHost.current = node;
+      rescueHostRef(node);
+    },
+    [rescueHostRef],
+  );
+  const lastDetailKey = useRef(detailKey);
+  useLayoutEffect(() => {
+    const was = lastDetailKey.current;
+    lastDetailKey.current = detailKey;
+    if (was == null || detailKey !== null) return;
+    if (focusIsLost()) listHost.current?.focus({ preventScroll: true });
+  }, [detailKey]);
   const remoteContent = ((): ReactNode => {
     switch (remoteState) {
       case "offline":
@@ -718,41 +788,70 @@ export function ConversationListPanel<L, R, J = never, P = never>(props: {
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
-      <div className="border-b p-2">
+      {/* The named container sits on this box because a container can't query
+          itself, so the row below can't be its own. */}
+      <div className={cn("border-b p-2", compactNew && "@container/gd-prhead")}>
         <div className="flex flex-wrap items-center gap-1">
           {/* Toolbar SEGMENTS run px-1.5 rather than the xs default px-2 — the
               scope row's five segments (the three scopes plus the fork lens pair)
               overflow the sidebar's default width by a pixel otherwise. The two
-              switchers match this. */}
-          {(["open", "closed"] as const).map((s) => (
-            <Button
-              key={s}
-              variant={stateFilter === s ? "secondary" : "ghost"}
-              size="xs"
-              className="px-1.5"
-              aria-pressed={stateFilter === s}
-              onClick={() => onStateFilter(s)}
-            >
-              {s === "open" ? "Open" : "Closed"}
-            </Button>
-          ))}
+              switchers match this. display:contents keeps each segment an item
+              of the row's flex, so they wrap one by one as before. */}
+          <span
+            role="group"
+            aria-label={stateOptions.groupLabel}
+            className="contents"
+          >
+            {stateOptions.values.map((s) => (
+              <Button
+                key={s}
+                variant={stateFilter === s ? "secondary" : "ghost"}
+                size="xs"
+                className="px-1.5"
+                aria-pressed={stateFilter === s}
+                onClick={() => onStateFilter(s)}
+              >
+                {stateOptions.labels[s]}
+              </Button>
+            ))}
+          </span>
           <DropdownMenu>
             <DropdownMenuTrigger
               render={
-                <Button variant="ghost" size="xs" className="ml-auto">
-                  <PlusIcon data-icon="inline-start" />
-                  New
-                  <CaretDownIcon data-icon="inline-end" />
-                </Button>
+                compactNew ? (
+                  <Button
+                    variant="ghost"
+                    size="xs"
+                    aria-label="New"
+                    title="New"
+                    className={cn("ml-auto", NEW_ICON_ONLY)}
+                  >
+                    <PlusIcon data-icon="inline-start" />
+                    <span data-slot="new-label">New</span>
+                    <CaretDownIcon data-icon="inline-end" />
+                  </Button>
+                ) : (
+                  <Button variant="ghost" size="xs" className="ml-auto">
+                    <PlusIcon data-icon="inline-start" />
+                    New
+                    <CaretDownIcon data-icon="inline-end" />
+                  </Button>
+                )
               }
             />
-            <DropdownMenuContent align="end" className="min-w-56">
+            <DropdownMenuContent align="end" className="min-w-56 max-w-80">
+              {/* A disabled row's reason rides its label, and only there: a title
+                  repeating it would be announced twice. */}
               <DropdownMenuItem
                 disabled={newMenu.ghDisabled}
-                title={newMenu.ghReason}
+                title={newMenu.ghDisabled ? undefined : newMenu.ghReason}
+                className={MENU_HELD_ROW_CLASS}
                 onClick={newMenu.onGh}
               >
                 {newMenu.ghLabel}
+                {newMenu.ghDisabled &&
+                  newMenu.ghReason &&
+                  ` — ${newMenu.ghReason}`}
               </DropdownMenuItem>
               <DropdownMenuItem onClick={newMenu.onLocal}>
                 {newMenu.localLabel}
@@ -768,8 +867,13 @@ export function ConversationListPanel<L, R, J = never, P = never>(props: {
         </div>
         {/* Both scope controls render null on providers/repos that can't offer
             them, so this row must strip itself when empty — keep them BARE
-            children: a wrapper element would defeat `empty:hidden`. */}
-        <div className="mt-1 flex flex-wrap items-center gap-1 empty:hidden">
+            children: a wrapper element would defeat `empty:hidden`.
+            With the Fork/Upstream pair, the five segments need 309.2px at
+            px-1.5 (7.2px per glyph); below a 316px header (headroom for font
+            load and rounding) the switchers' compact arm drops them to px-1 and
+            shows Needs review as Review, 246px at the 271px floor. CSS-only,
+            keyed on `group/scope` here and the lens switch's data-slot. */}
+        <div className="group/scope mt-1 flex flex-wrap items-center gap-1 empty:hidden">
           {presetControl}
           {lensControl}
         </div>
@@ -796,7 +900,7 @@ export function ConversationListPanel<L, R, J = never, P = never>(props: {
         <div
           // The host every remote arm swaps inside, so a Retry's focus lands
           // here, where the arrow keys still reach the list's nav.
-          ref={remoteRescue.hostRef}
+          ref={setListHost}
           tabIndex={-1}
           className="outline-none"
           onKeyDown={onListKeyDown}
@@ -814,7 +918,7 @@ export function ConversationListPanel<L, R, J = never, P = never>(props: {
                 <p className="px-3 py-2 text-xs text-muted-foreground">
                   {stateLocal.length > 0
                     ? `No local ${localNoun} match the filter.`
-                    : `No ${stateFilter} local ${localNoun}.`}
+                    : `No ${stateWord} local ${localNoun}.`}
                 </p>
               ) : (
                 visibleLocal.map((item) => {
@@ -913,12 +1017,17 @@ export function ConversationListPanel<L, R, J = never, P = never>(props: {
 
           {/* "Load more" for the remote section, at the very bottom of the list.
               Only the remote list paginates (local + Jira load in full). */}
-          {hasMore && onLoadMore && (
-            <LoadMoreRow
-              count={remoteCount ?? 0}
-              loading={loadingMore ?? false}
-              onLoadMore={onLoadMore}
-            />
+          {remoteCapped ? (
+            <ListCapNote count={remoteCount ?? 0} noun={remoteNoun} />
+          ) : (
+            hasMore &&
+            onLoadMore && (
+              <LoadMoreRow
+                count={remoteCount ?? 0}
+                loading={loadingMore ?? false}
+                onLoadMore={onLoadMore}
+              />
+            )
           )}
         </div>
       </ScrollArea>

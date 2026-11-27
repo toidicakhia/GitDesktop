@@ -1,16 +1,28 @@
 use tauri::State;
 
 use crate::error::{AppError, AppResult};
-use crate::git::runner::{run_git, run_git_mutating_input, run_git_raw, DEFAULT_TIMEOUT};
-use crate::git::types::{DiffStatEntry, FileDiff, StagedDiff};
+use crate::git::history::unborn_head;
+use crate::git::ops::{discard_rel_path, discard_shown, linked_component, DISCARD_LINKED};
+use crate::git::runner::{
+    run_git, run_git_input, run_git_mutating_input, run_git_raw, GitOutput, DEFAULT_TIMEOUT,
+};
+use crate::git::types::{BinaryKind, DiffStatEntry, FileDiff, StagedDiff};
 use crate::image_sniff::{dimensions_within_caps, has_raster_magic, sniff_image};
 use crate::state::AppState;
 
 /// Cap on file bytes shipped for image previews.
 const IMAGE_MAX_BYTES: usize = 20_000_000;
 
-/// One file's bytes for the webview, or the reason they are being withheld. A refusal
-/// is a STATE rather than an error: the diff view has a pane to show for it.
+#[cfg(test)]
+thread_local! {
+    static PROBE_SPAWNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static SHOW_SPAWNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static TYPE_SPAWNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static VERIFY_SPAWNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static HASH_SPAWNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// One file's bytes for the webview, or a size refusal the diff view can display.
 #[derive(Debug, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FileBytes {
@@ -20,55 +32,278 @@ pub struct FileBytes {
     /// anything else (SVG, BMP, ICO, text, …), which ships bounded by bytes alone.
     pub mime: Option<String>,
     pub too_large: bool,
+    /// Content bytes when known; dimension refusals deliberately carry no byte size.
+    pub size: Option<u64>,
 }
 
 /// Whether `path` stays inside whatever it is joined onto: relative, with no `..`.
 /// `Path::join` REPLACES the base on an absolute or root/drive-prefixed right side,
 /// and a `..` walks out of it, so either would read a file outside the repo.
-fn is_repo_relative(path: &str) -> bool {
+pub(crate) fn is_repo_relative(path: &str) -> bool {
     use std::path::Component;
     std::path::Path::new(path)
         .components()
         .all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
 }
 
+enum PreviewRead {
+    Absent,
+    TooLarge(u64),
+    Bytes(Vec<u8>, Option<u64>),
+}
+
+fn preview_read_refusal(raw: &str, why: &str) -> AppError {
+    AppError::InvalidArgument(format!("Can't read {} — {why}.", discard_shown(raw)))
+}
+
+#[cfg(windows)]
+pub(crate) const NO_VERBATIM_FORM: &str = "the path has no verbatim form";
+
+/// What a repo-relative working-tree path names, read through the verbatim,
+/// link-refusing chain the working-tree preview and blob-size reads share. Its
+/// non-regular arms carry reasons only; each caller words its own refusal around
+/// them.
+pub(crate) enum WorktreeEntry {
+    Absent,
+    Linked,
+    NotRegular,
+    Regular {
+        path: std::path::PathBuf,
+        len: u64,
+    },
+    #[cfg(windows)]
+    NoVerbatim,
+}
+
+/// Stats `rel` under `repo` without following a link at any component; `path` is
+/// the spelling it stat'ed, so a caller that opens the file opens the same one.
+pub(crate) fn worktree_entry(repo: &str, rel: &str) -> AppResult<WorktreeEntry> {
+    let path = std::path::Path::new(repo).join(rel);
+    #[cfg(windows)]
+    let Some(path) = crate::fsops::verbatim_path(&path) else {
+        return Ok(WorktreeEntry::NoVerbatim);
+    };
+    if linked_component(repo, rel, true)? {
+        return Ok(WorktreeEntry::Linked);
+    }
+    let metadata = match std::fs::symlink_metadata(&path) {
+        Ok(metadata) => metadata,
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            return Ok(WorktreeEntry::Absent)
+        }
+        Err(e) => return Err(e.into()),
+    };
+    if !metadata.is_file() {
+        return Ok(WorktreeEntry::NotRegular);
+    }
+    Ok(WorktreeEntry::Regular {
+        len: metadata.len(),
+        path,
+    })
+}
+
+fn read_preview_worktree(repo: &str, raw: &str, rel: &str) -> AppResult<PreviewRead> {
+    let (path, len) = match worktree_entry(repo, rel)? {
+        WorktreeEntry::Absent => return Ok(PreviewRead::Absent),
+        WorktreeEntry::Linked => return Err(preview_read_refusal(raw, DISCARD_LINKED)),
+        WorktreeEntry::NotRegular => {
+            return Err(preview_read_refusal(raw, "it isn't a regular file"))
+        }
+        #[cfg(windows)]
+        WorktreeEntry::NoVerbatim => return Err(preview_read_refusal(raw, NO_VERBATIM_FORM)),
+        WorktreeEntry::Regular { path, len } => (path, len),
+    };
+    read_worktree_capped(len, || std::fs::File::open(&path))
+}
+
+fn read_worktree_capped<R: std::io::Read>(
+    len: u64,
+    open: impl FnOnce() -> std::io::Result<R>,
+) -> AppResult<PreviewRead> {
+    use std::io::Read;
+    if len > IMAGE_MAX_BYTES as u64 {
+        return Ok(PreviewRead::TooLarge(len));
+    }
+    let mut bytes = Vec::new();
+    open()?
+        .take(IMAGE_MAX_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    // A read past the cap means the file grew since the stat, so `len` is stale there;
+    // a complete read reports its own length, so the stat size is never needed.
+    Ok(PreviewRead::Bytes(bytes, None))
+}
+
+/// Absence is what git reports as a missing path or stage (it words an unknown
+/// full object id the same way), a missing ancestor of a base that resolves, or a
+/// HEAD/@ read while HEAD is unborn. Other failures stay errors, so a bad
+/// revision name can't pass for an absent file.
+async fn preview_rev_failure(repo: &str, rev: &str, out: GitOutput) -> AppResult<()> {
+    if [
+        "does not exist in '",
+        "exists on disk, but not in ",
+        "does not exist (neither on disk nor in the index)",
+        "is in the index, but not at stage",
+    ]
+    .iter()
+    .any(|text| out.stderr.contains(text))
+    {
+        return Ok(());
+    }
+    let mut base = rev;
+    loop {
+        let before_digits = base.trim_end_matches(|c: char| c.is_ascii_digit());
+        let Some(prefix) = before_digits.strip_suffix(['~', '^']) else {
+            break;
+        };
+        if prefix.is_empty() {
+            break;
+        }
+        base = prefix;
+    }
+    if matches!(base, "HEAD" | "@") && unborn_head(repo).await? {
+        return Ok(());
+    }
+    if out.stderr.contains("invalid object name '") && base.len() < rev.len() {
+        let base = format!("{base}^{{commit}}");
+        #[cfg(test)]
+        VERIFY_SPAWNS.with(|n| n.set(n.get() + 1));
+        let verified = run_git_raw(
+            Some(repo),
+            &["rev-parse", "--verify", "--quiet", &base],
+            DEFAULT_TIMEOUT,
+        )
+        .await?;
+        if verified.code == 0 {
+            return Ok(());
+        }
+    }
+    out.exit_verdict().map(|_| ())
+}
+
+/// Whether `spec` names a blob. Callers ask only after a read found an object
+/// there, so the type read can't fail for a missing one and a failure is an error.
+async fn names_a_blob(repo: &str, spec: &str) -> AppResult<bool> {
+    #[cfg(test)]
+    TYPE_SPAWNS.with(|n| n.set(n.get() + 1));
+    let out = run_git(Some(repo), &["cat-file", "-t", spec], DEFAULT_TIMEOUT).await?;
+    Ok(out.stdout_lossy().trim() == "blob")
+}
+
 /// Raw file bytes (base64) at a revision, or from the working tree when
 /// `rev` is None. `None` result = the file doesn't exist there (e.g. the
-/// old side of an added file). Drives the image diff view.
+/// old side of an added file, or a directory or submodule at that path).
+/// `probe_size` opts document-chosen revision reads into a size check before
+/// buffering; omitted means a single read.
 #[tauri::command]
 pub async fn git_file_base64(
     repo_path: String,
     rev: Option<String>,
     file_path: String,
+    probe_size: Option<bool>,
 ) -> AppResult<Option<FileBytes>> {
-    use base64::Engine;
-    let bytes: Option<Vec<u8>> = match rev {
+    let read = match rev {
         Some(rev) => {
             if rev.is_empty() || rev.starts_with('-') {
                 return Err(AppError::InvalidArgument(format!("invalid rev: {rev}")));
             }
             let spec = format!("{rev}:{file_path}");
-            let out = run_git_raw(Some(&repo_path), &["show", &spec], DEFAULT_TIMEOUT).await?;
-            // Nonzero exit = the path doesn't exist at that revision.
-            (out.code == 0).then_some(out.stdout)
+            if probe_size == Some(true) {
+                #[cfg(test)]
+                PROBE_SPAWNS.with(|n| n.set(n.get() + 1));
+                let out = run_git_raw(
+                    Some(&repo_path),
+                    &["cat-file", "-s", &spec],
+                    DEFAULT_TIMEOUT,
+                )
+                .await?;
+                if out.code != 0 {
+                    preview_rev_failure(&repo_path, &rev, out).await?;
+                    return Ok(None);
+                }
+                let size = out.stdout_lossy().trim().parse::<u64>().map_err(|_| {
+                    AppError::Command("Git returned an unreadable file size.".into())
+                })?;
+                if size > IMAGE_MAX_BYTES as u64 {
+                    // The size is any object's: a tree past the cap is no file, not a large one.
+                    if !names_a_blob(&repo_path, &spec).await? {
+                        return Ok(None);
+                    }
+                    return Ok(Some(FileBytes {
+                        base64: None,
+                        mime: None,
+                        too_large: true,
+                        size: Some(size),
+                    }));
+                }
+            }
+            #[cfg(test)]
+            SHOW_SPAWNS.with(|n| n.set(n.get() + 1));
+            // `--no-color` keeps a user's `color.diff` off a tree's listing; a blob's
+            // bytes print unchanged. No `--pretty`: it loads every `pretty.*` key, and
+            // a malformed one would fail the read.
+            let out = run_git_raw(
+                Some(&repo_path),
+                &["show", "--no-color", &spec],
+                DEFAULT_TIMEOUT,
+            )
+            .await?;
+            // Failures stay `git show`'s, which every git version words as
+            // preview_rev_failure reads them; only a success that opens like a tree's
+            // listing or a commit's log pays one type read.
+            if out.code != 0 {
+                preview_rev_failure(&repo_path, &rev, out).await?;
+                PreviewRead::Absent
+            } else if (out.stdout.starts_with(b"tree ") || out.stdout.starts_with(b"commit "))
+                && !names_a_blob(&repo_path, &spec).await?
+            {
+                PreviewRead::Absent
+            } else {
+                let size = out.stdout.len() as u64;
+                PreviewRead::Bytes(out.stdout, Some(size))
+            }
         }
         None => {
             if !is_repo_relative(&file_path) {
                 return Err(AppError::InvalidArgument(format!(
-                    "invalid path: {file_path}"
+                    "invalid path: {}",
+                    discard_shown(&file_path)
                 )));
             }
-            tokio::fs::read(std::path::Path::new(&repo_path).join(&file_path))
+            let rel = discard_rel_path(&file_path)
+                .map_err(|why| preview_read_refusal(&file_path, why))?;
+            tokio::task::spawn_blocking(move || read_preview_worktree(&repo_path, &file_path, &rel))
                 .await
-                .ok()
+                .map_err(|e| AppError::Command(e.to_string()))??
         }
     };
-    let Some(bytes) = bytes else { return Ok(None) };
+    finish_preview(read)
+}
+
+fn finish_preview(read: PreviewRead) -> AppResult<Option<FileBytes>> {
+    use base64::Engine;
+    let (bytes, size) = match read {
+        PreviewRead::Absent => return Ok(None),
+        PreviewRead::TooLarge(size) => {
+            return Ok(Some(FileBytes {
+                base64: None,
+                mime: None,
+                too_large: true,
+                size: Some(size),
+            }))
+        }
+        PreviewRead::Bytes(bytes, size) => (bytes, size),
+    };
     if bytes.len() > IMAGE_MAX_BYTES {
         return Ok(Some(FileBytes {
             base64: None,
             mime: None,
             too_large: true,
+            size,
         }));
     }
     // The byte cap bounds the compressed copy and says nothing about the decode the
@@ -91,6 +326,7 @@ pub async fn git_file_base64(
             base64: None,
             mime: sniffed.map(|(media_type, _, _)| media_type.to_string()),
             too_large: true,
+            size: None,
         }));
     }
     // Bytes that open with no raster magic at all ship under the byte cap alone. SVG is
@@ -104,6 +340,7 @@ pub async fn git_file_base64(
         base64: Some(base64::engine::general_purpose::STANDARD.encode(&bytes)),
         mime: sniffed.map(|(media_type, _, _)| media_type.to_string()),
         too_large: false,
+        size: Some(bytes.len() as u64),
     }))
 }
 
@@ -516,12 +753,27 @@ fn sole_rename_section(stdout: &[u8]) -> Option<Vec<u8>> {
     Some([&stdout[..starts[0]], section].concat())
 }
 
+/// A view diff's options-and-revs argv, with `-w` appended when whitespace is
+/// hidden. Only the argv whose stdout becomes `FileDiff.text` take it: a
+/// `--name-status`/`--name-only` probe must keep agreeing with the file list.
+pub(crate) fn with_ignore_whitespace<'a>(
+    content: &[&'a str],
+    ignore_whitespace: Option<bool>,
+) -> Vec<&'a str> {
+    let mut args = content.to_vec();
+    if ignore_whitespace == Some(true) {
+        args.push("-w");
+    }
+    args
+}
+
 #[tauri::command]
 pub async fn git_diff_file(
     repo_path: String,
     file_path: String,
     staged: bool,
     untracked: bool,
+    ignore_whitespace: Option<bool>,
 ) -> AppResult<FileDiff> {
     let out = if untracked {
         // Full-file "added" diff for files git doesn't track yet.
@@ -529,19 +781,10 @@ pub async fn git_diff_file(
         // means "differences found" for --no-index.
         // `--no-index` takes FILESYSTEM paths, not pathspecs — `:(literal)` here
         // fails with "could not access" (measured), so this half stays raw.
-        let out = run_git_raw(
-            Some(&repo_path),
-            &[
-                "diff",
-                "--no-ext-diff",
-                "--no-index",
-                "--",
-                "/dev/null",
-                &file_path,
-            ],
-            DEFAULT_TIMEOUT,
-        )
-        .await?;
+        let mut args =
+            with_ignore_whitespace(&["diff", "--no-ext-diff", "--no-index"], ignore_whitespace);
+        args.extend(["--", "/dev/null", file_path.as_str()]);
+        let out = run_git_raw(Some(&repo_path), &args, DEFAULT_TIMEOUT).await?;
         if out.code > 1 {
             return Err(AppError::Git {
                 code: out.code,
@@ -559,7 +802,10 @@ pub async fn git_diff_file(
         diff_with_rename_pairing(
             &repo_path,
             &file_path,
-            &["diff", "--no-ext-diff", "--no-color", "--cached"],
+            &with_ignore_whitespace(
+                &["diff", "--no-ext-diff", "--no-color", "--cached"],
+                ignore_whitespace,
+            ),
             &["diff", "--no-ext-diff", "--name-status", "-z", "--cached"],
         )
         .await?
@@ -567,7 +813,9 @@ pub async fn git_diff_file(
         // Literal pathspec: a `[slug]`-style path would otherwise splice its
         // glob-siblings' hunks into this file's diff.
         let spec = crate::git::pathspec::literal(&file_path);
-        let args = ["diff", "--no-ext-diff", "--no-color", "--", spec.as_str()];
+        let mut args =
+            with_ignore_whitespace(&["diff", "--no-ext-diff", "--no-color"], ignore_whitespace);
+        args.extend(["--", spec.as_str()]);
         PathDiff {
             stdout: run_git(Some(&repo_path), &args, DEFAULT_TIMEOUT)
                 .await?
@@ -607,12 +855,16 @@ pub async fn git_session_file_diff(
     repo_path: String,
     file_path: String,
     base: String,
+    ignore_whitespace: Option<bool>,
 ) -> AppResult<FileDiff> {
     // base → working tree: captures both committed-turn changes and uncommitted edits.
     let out = diff_with_rename_pairing(
         &repo_path,
         &file_path,
-        &["diff", "--no-ext-diff", "--no-color", &base],
+        &with_ignore_whitespace(
+            &["diff", "--no-ext-diff", "--no-color", &base],
+            ignore_whitespace,
+        ),
         &["diff", "--no-ext-diff", "--name-status", "-z", &base],
     )
     .await?;
@@ -633,19 +885,10 @@ pub async fn git_session_file_diff(
         if !others.stdout_lossy().trim().is_empty() {
             // `--no-index` takes a FILESYSTEM path, so this one stays raw (see
             // git_diff_file); only the pathspec-taking probe above is literalized.
-            let no_index = run_git_raw(
-                Some(&repo_path),
-                &[
-                    "diff",
-                    "--no-ext-diff",
-                    "--no-index",
-                    "--",
-                    "/dev/null",
-                    &file_path,
-                ],
-                DEFAULT_TIMEOUT,
-            )
-            .await?;
+            let mut args =
+                with_ignore_whitespace(&["diff", "--no-ext-diff", "--no-index"], ignore_whitespace);
+            args.extend(["--", "/dev/null", file_path.as_str()]);
+            let no_index = run_git_raw(Some(&repo_path), &args, DEFAULT_TIMEOUT).await?;
             // exit 1 just means "differences found" for --no-index; >1 is a real error.
             if no_index.code > 1 {
                 return Err(AppError::Git {
@@ -1124,6 +1367,7 @@ fn untracked_line_stats(
             added,
             deleted: 0,
             is_binary,
+            binary_kind: None,
         };
         let path = root.join(rel);
         let Ok(meta) = std::fs::symlink_metadata(&path) else {
@@ -1202,12 +1446,27 @@ pub async fn git_working_line_stats(repo_path: String) -> AppResult<WorkingLineS
     let (staged, unstaged, untracked) = tokio::try_join!(
         run_git(
             Some(&repo_path),
-            &["diff", "--cached", "--numstat", "-z"],
+            &[
+                "diff",
+                "--no-ext-diff",
+                "--cached",
+                "--raw",
+                "--no-abbrev",
+                "--numstat",
+                "-z",
+            ],
             DEFAULT_TIMEOUT,
         ),
         run_git(
             Some(&repo_path),
-            &["diff", "--numstat", "-z"],
+            &[
+                "diff",
+                "--no-ext-diff",
+                "--raw",
+                "--no-abbrev",
+                "--numstat",
+                "-z",
+            ],
             DEFAULT_TIMEOUT,
         ),
         // Enumerating untracked paths is the one arm allowed to fail: an error or a
@@ -1228,7 +1487,9 @@ pub async fn git_working_line_stats(repo_path: String) -> AppResult<WorkingLineS
             )
         }
     )?;
-    let mut unstaged_entries = parse_numstat_z(&unstaged.stdout_lossy());
+    let unstaged_text = unstaged.stdout_lossy();
+    let (mut unstaged_entries, raw) = raw_numstat_rows(&unstaged_text);
+    prove_unstaged_modes(&repo_path, &mut unstaged_entries, &raw).await;
     let paths: Vec<&str> = untracked.split('\0').filter(|p| !p.is_empty()).collect();
     // No probe matters without untracked paths, so an empty set spawns none of them.
     // A FAILED probe must not substitute sniff semantics for git's: every path this
@@ -1267,7 +1528,7 @@ pub async fn git_working_line_stats(repo_path: String) -> AppResult<WorkingLineS
         unstaged_entries.extend(untracked_entries);
     }
     Ok(WorkingLineStats {
-        staged: parse_numstat_z(&staged.stdout_lossy()),
+        staged: parse_raw_numstat_z(&staged.stdout_lossy()),
         unstaged: unstaged_entries,
     })
 }
@@ -1341,6 +1602,178 @@ pub fn parse_numstat_z(text: &str) -> Vec<DiffStatEntry> {
         .collect()
 }
 
+struct RawStat<'a> {
+    old_mode: &'a str,
+    new_mode: &'a str,
+    old_id: &'a str,
+    new_id: &'a str,
+    status: &'a str,
+}
+
+impl RawStat<'_> {
+    fn kind(&self) -> Option<BinaryKind> {
+        // Equal non-zero ids prove unchanged content; zero ids carry no such proof.
+        if self.old_id != self.new_id || self.old_id.bytes().all(|b| b == b'0') {
+            return None;
+        }
+        match (self.status, self.old_mode != self.new_mode) {
+            ("M", true) => Some(BinaryKind::Mode),
+            ("R100", false) => Some(BinaryKind::Renamed),
+            ("R100", true) => Some(BinaryKind::RenamedMode),
+            _ => None,
+        }
+    }
+
+    fn needs_worktree_proof(&self) -> bool {
+        self.status == "M"
+            && self.new_id.bytes().all(|b| b == b'0')
+            && self.old_mode != self.new_mode
+            && matches!(self.old_mode, "100644" | "100755")
+            && matches!(self.new_mode, "100644" | "100755")
+    }
+}
+
+/// Only binary rows with proven unchanged content receive a kind.
+pub fn parse_raw_numstat_z(text: &str) -> Vec<DiffStatEntry> {
+    raw_numstat_rows(text).0
+}
+
+// Raw and numstat share one spawn so rename pairing agrees. The first non-raw
+// token ends the raw block permanently; path tokens are consumed by record count.
+fn raw_numstat_rows(
+    text: &str,
+) -> (
+    Vec<DiffStatEntry>,
+    std::collections::HashMap<&str, RawStat<'_>>,
+) {
+    let mut raw = std::collections::HashMap::new();
+    let mut rest = text;
+    while let Some((header, after_header)) = rest.split_once('\0') {
+        let Some(header) = header.strip_prefix(':') else {
+            break;
+        };
+        let fields: Vec<_> = header.split(' ').collect();
+        let [old_mode, new_mode, old_id, new_id, status] = fields.as_slice() else {
+            break;
+        };
+        if fields.iter().any(|field| field.is_empty()) {
+            break;
+        }
+        let Some((mut path, mut after_path)) = after_header.split_once('\0') else {
+            break;
+        };
+        if status.starts_with(['R', 'C']) {
+            let Some((new_path, tail)) = after_path.split_once('\0') else {
+                break;
+            };
+            path = new_path;
+            after_path = tail;
+        }
+        raw.insert(
+            path,
+            RawStat {
+                old_mode,
+                new_mode,
+                old_id,
+                new_id,
+                status,
+            },
+        );
+        rest = after_path;
+    }
+    let mut entries = parse_numstat_z(rest);
+    for entry in &mut entries {
+        if entry.is_binary && !entry.path.contains(char::REPLACEMENT_CHARACTER) {
+            entry.binary_kind = raw.get(entry.path.as_str()).and_then(RawStat::kind);
+        }
+    }
+    (entries, raw)
+}
+
+// One batch budget bounds content re-reads on every working-tree poll; a file past
+// the remaining budget is skipped and keeps `bin`, and later files may still fit.
+const MODE_PROOF_MAX_BYTES: u64 = 32 * 1024 * 1024;
+
+async fn prove_unstaged_modes(
+    repo: &str,
+    entries: &mut [DiffStatEntry],
+    raw: &std::collections::HashMap<&str, RawStat<'_>>,
+) {
+    let mut candidates = Vec::new();
+    let mut bytes = 0;
+    for (index, entry) in entries.iter().enumerate() {
+        let Some(record) = raw.get(entry.path.as_str()) else {
+            continue;
+        };
+        if !entry.is_binary
+            || !record.needs_worktree_proof()
+            || entry.path.contains(['\n', char::REPLACEMENT_CHARACTER])
+        {
+            continue;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(std::path::Path::new(repo).join(&entry.path))
+        else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        if meta.len() > MODE_PROOF_MAX_BYTES - bytes {
+            continue;
+        }
+        bytes += meta.len();
+        candidates.push((index, record.old_id));
+    }
+    if candidates.is_empty() {
+        return;
+    }
+    hash_mode_candidates(repo, entries, &candidates).await;
+}
+
+async fn hash_mode_candidates(
+    repo: &str,
+    entries: &mut [DiffStatEntry],
+    candidates: &[(usize, &str)],
+) {
+    // hash-object has line-delimited stdin, with C quoting for unusual path bytes.
+    // Default filters are required: the comparison is against index content.
+    let mut input = String::new();
+    for (index, _) in candidates {
+        input.push('"');
+        for ch in entries[*index].path.chars() {
+            match ch {
+                '"' => input.push_str("\\\""),
+                '\\' => input.push_str("\\\\"),
+                ch if ch.is_ascii_control() => input.push_str(&format!("\\{:03o}", ch as u8)),
+                ch => input.push(ch),
+            }
+        }
+        input.push_str("\"\n");
+    }
+    #[cfg(test)]
+    HASH_SPAWNS.with(|n| n.set(n.get() + 1));
+    let Ok(out) = run_git_input(
+        Some(repo),
+        &["hash-object", "--stdin-paths"],
+        Some(&input),
+        DEFAULT_TIMEOUT,
+    )
+    .await
+    else {
+        return;
+    };
+    let output = out.stdout_lossy();
+    let ids: Vec<_> = output.lines().collect();
+    if ids.len() != candidates.len() {
+        return;
+    }
+    for ((index, old_id), id) in candidates.iter().zip(ids) {
+        if id == *old_id && !id.bytes().all(|b| b == b'0') {
+            entries[*index].binary_kind = Some(BinaryKind::Mode);
+        }
+    }
+}
+
 /// [`parse_numstat_z`] keeping both sides of a rename (see [`DiffStatRow`]).
 pub(crate) fn parse_numstat_z_rows(text: &str) -> Vec<DiffStatRow> {
     let mut rows = Vec::new();
@@ -1381,6 +1814,7 @@ pub(crate) fn parse_numstat_z_rows(text: &str) -> Vec<DiffStatRow> {
                 added,
                 deleted,
                 is_binary,
+                binary_kind: None,
             },
             names,
         });
@@ -1391,7 +1825,384 @@ pub(crate) fn parse_numstat_z_rows(text: &str) -> Vec<DiffStatRow> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::git::runner::TEST_GIT_HANG_GUARD;
     use crate::image_sniff::{jpeg_fixture, png_fixture, stuffed_pair_jpeg};
+
+    #[test]
+    fn raw_numstat_kinds_require_binary_unchanged_content() {
+        for width in [40, 64] {
+            let id = "a".repeat(width);
+            let other = "b".repeat(width);
+            let zero = "0".repeat(width);
+            for (status, new_mode, new_id, counts, expected) in [
+                ("M", "100755", &id, "-\t-", Some(BinaryKind::Mode)),
+                ("R100", "100644", &id, "-\t-", Some(BinaryKind::Renamed)),
+                ("R100", "100755", &id, "-\t-", Some(BinaryKind::RenamedMode)),
+                ("R87", "100755", &id, "-\t-", None),
+                ("C100", "100755", &id, "-\t-", None),
+                ("A", "100755", &id, "-\t-", None),
+                ("D", "100755", &id, "-\t-", None),
+                ("T", "120000", &id, "-\t-", None),
+                ("M", "100755", &other, "-\t-", None),
+                ("M", "100755", &zero, "-\t-", None),
+                ("M", "100644", &id, "-\t-", None),
+                ("M", "100755", &id, "0\t0", None),
+                ("R100", "100644", &id, "0\t0", None),
+            ] {
+                let paths = if status.starts_with(['R', 'C']) {
+                    "old\0:new\0"
+                } else {
+                    ":new\0"
+                };
+                let numpath = if status.starts_with(['R', 'C']) {
+                    "\0old\0:new\0"
+                } else {
+                    ":new\0"
+                };
+                let text = format!(
+                    ":100644 {new_mode} {id} {new_id} {status}\0{paths}{counts}\t{numpath}"
+                );
+                let rows = parse_raw_numstat_z(&text);
+                assert_eq!(rows.len(), 1, "{text:?}");
+                assert_eq!(rows[0].path, ":new");
+                assert_eq!(rows[0].binary_kind, expected, "{text:?}");
+            }
+            let zero_ids = format!(":100644 100755 {zero} {zero} M\0zero\0-\t-\tzero\0");
+            assert_eq!(parse_raw_numstat_z(&zero_ids)[0].binary_kind, None);
+            let missing = format!(":100644 100755 {id} {id} M\0raw-only\0-\t-\tmissing\0");
+            let rows = parse_raw_numstat_z(&missing);
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].binary_kind, None);
+        }
+        assert!(parse_raw_numstat_z("").is_empty());
+        let rows = parse_raw_numstat_z("-\t-\t:plain\0-\t-\t\0old\0new\0");
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|row| row.binary_kind.is_none()));
+    }
+
+    #[test]
+    fn binary_kind_and_stat_wire_keys_are_exact() {
+        for (kind, tag) in [
+            (BinaryKind::Mode, "mode"),
+            (BinaryKind::Renamed, "renamed"),
+            (BinaryKind::RenamedMode, "renamedMode"),
+        ] {
+            assert_eq!(serde_json::to_value(kind).unwrap(), tag);
+        }
+        for kind in [None, Some(BinaryKind::Mode)] {
+            let value = serde_json::to_value(DiffStatEntry {
+                path: "a".into(),
+                added: 0,
+                deleted: 0,
+                is_binary: true,
+                binary_kind: kind,
+            })
+            .unwrap();
+            assert_eq!(
+                value,
+                serde_json::json!({
+                    "path": "a", "added": 0, "deleted": 0, "isBinary": true, "binaryKind": kind,
+                })
+            );
+            assert!(value.get("binary_kind").is_none());
+            assert!(value.get("is_binary").is_none());
+        }
+    }
+
+    #[test]
+    fn raw_numstat_lossy_path_collisions_never_receive_a_kind() {
+        let id = "a".repeat(40);
+        let other = "b".repeat(40);
+        let paths: [&[u8]; 3] = [b"bad\xff", b"bad\xfe", b"plain"];
+        let mut bytes = Vec::new();
+        for (path, new_id) in paths.iter().zip([&other, &id, &id]) {
+            bytes.extend_from_slice(format!(":100644 100755 {id} {new_id} M\0").as_bytes());
+            bytes.extend_from_slice(path);
+            bytes.push(0);
+        }
+        for path in paths {
+            bytes.extend_from_slice(b"-\t-\t");
+            bytes.extend_from_slice(path);
+            bytes.push(0);
+        }
+        let rows = parse_raw_numstat_z(&String::from_utf8_lossy(&bytes));
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].path, rows[1].path);
+        assert!(rows[0].path.contains(char::REPLACEMENT_CHARACTER));
+        assert_eq!(rows[0].binary_kind, None);
+        assert_eq!(rows[1].binary_kind, None);
+        assert_eq!(rows[2].binary_kind, Some(BinaryKind::Mode));
+    }
+
+    fn assert_binary_kind(rows: &[DiffStatEntry], path: &str, kind: Option<BinaryKind>) {
+        let matches: Vec<_> = rows.iter().filter(|row| row.path == path).collect();
+        assert_eq!(matches.len(), 1, "{path}: {rows:?}");
+        assert!(matches[0].is_binary, "{path}");
+        assert_eq!(matches[0].binary_kind, kind, "{path}");
+    }
+
+    #[tokio::test]
+    async fn working_and_compare_rows_preserve_binary_kinds() {
+        let (_tmp, dir, repo) = init_line_stats_repo("gd-binary-kinds-").await;
+        git_ok(&repo, &["config", "core.filemode", "false"]).await;
+        git_ok(&repo, &["config", "diff.renames", "true"]).await;
+        for name in ["content", "mode", "rename", "renmode", "edited", "b2l"] {
+            std::fs::write(dir.join(name), format!("{name}\0before")).unwrap();
+        }
+        for name in ["text", "text-rename", "l2b"] {
+            std::fs::write(dir.join(name), "text\n").unwrap();
+        }
+        git_ok(&repo, &["add", "-A"]).await;
+        let link = git_ok(&repo, &["hash-object", "l2b"]).await;
+        git_ok(
+            &repo,
+            &[
+                "update-index",
+                "--cacheinfo",
+                &format!("120000,{},l2b", link.trim()),
+            ],
+        )
+        .await;
+        git_ok(&repo, &["commit", "-qm", "base"]).await;
+        git_ok(&repo, &["branch", "kind-base"]).await;
+        std::fs::write(dir.join("content"), b"content\0staged").unwrap();
+        git_ok(&repo, &["add", "content"]).await;
+        std::fs::write(dir.join("content"), b"content\0unstaged").unwrap();
+        git_ok(&repo, &["update-index", "--chmod=+x", "mode"]).await;
+        for (from, to) in [
+            ("rename", "renamed"),
+            ("renmode", "renamed-mode"),
+            ("edited", "edited-new"),
+            ("text-rename", "text-renamed"),
+        ] {
+            git_ok(&repo, &["mv", from, to]).await;
+        }
+        git_ok(&repo, &["update-index", "--chmod=+x", "renamed-mode"]).await;
+        std::fs::write(dir.join("edited-new"), b"\0unrelated payload").unwrap();
+        std::fs::write(dir.join("text"), "new text\n").unwrap();
+        std::fs::write(dir.join("empty"), "").unwrap();
+        std::fs::write(dir.join("added"), b"added\0binary").unwrap();
+        std::fs::write(dir.join("l2b"), b"binary\0target").unwrap();
+        git_ok(
+            &repo,
+            &["add", "edited-new", "text", "empty", "added", "l2b"],
+        )
+        .await;
+        let blob = git_ok(&repo, &["hash-object", "l2b"]).await;
+        git_ok(
+            &repo,
+            &[
+                "update-index",
+                "--cacheinfo",
+                &format!("100644,{},l2b", blob.trim()),
+            ],
+        )
+        .await;
+        git_ok(
+            &repo,
+            &[
+                "update-index",
+                "--cacheinfo",
+                &format!("120000,{},b2l", link.trim()),
+            ],
+        )
+        .await;
+        std::fs::write(dir.join("untracked"), b"new\0binary").unwrap();
+
+        HASH_SPAWNS.with(|n| n.set(0));
+        let stats = git_working_line_stats(repo.clone()).await.unwrap();
+        assert_eq!(HASH_SPAWNS.with(|n| n.get()), 0);
+        assert_binary_kind(&stats.unstaged, "content", None);
+        assert_binary_kind(&stats.unstaged, "untracked", None);
+        git_ok(&repo, &["commit", "-qm", "changes"]).await;
+        git_ok(&repo, &["branch", "kind-tip"]).await;
+        let compare = crate::git::compare::git_branch_diff_files(
+            repo.clone(),
+            "kind-base".into(),
+            "kind-tip".into(),
+        )
+        .await
+        .unwrap();
+        for rows in [&stats.staged, &compare] {
+            assert_binary_kind(rows, "mode", Some(BinaryKind::Mode));
+            assert_binary_kind(rows, "renamed", Some(BinaryKind::Renamed));
+            assert_binary_kind(rows, "renamed-mode", Some(BinaryKind::RenamedMode));
+            for name in ["content", "edited", "edited-new", "added", "b2l", "l2b"] {
+                assert_binary_kind(rows, name, None);
+            }
+            for name in ["text", "text-renamed", "empty"] {
+                let row = rows.iter().find(|row| row.path == name).unwrap();
+                assert!(!row.is_binary);
+                assert_eq!(row.binary_kind, None);
+            }
+        }
+        git_ok(&repo, &["config", "diff.renames", "false"]).await;
+        let unpaired =
+            crate::git::compare::git_branch_diff_files(repo, "kind-base".into(), "kind-tip".into())
+                .await
+                .unwrap();
+        assert_binary_kind(&unpaired, "rename", None);
+        assert_binary_kind(&unpaired, "renamed", None);
+    }
+
+    #[tokio::test]
+    async fn unstaged_mode_proof_is_filtered_bounded_and_one_spawn() {
+        let (_tmp, dir, repo) = init_line_stats_repo("gd-mode-proof-").await;
+        git_ok(&repo, &["config", "core.filemode", "false"]).await;
+        for name in ["mode", "changed"] {
+            std::fs::write(dir.join(name), format!("{name}\0binary")).unwrap();
+        }
+        git_ok(&repo, &["add", "-A"]).await;
+        git_ok(&repo, &["update-index", "--chmod=+x", "mode", "changed"]).await;
+        git_ok(&repo, &["commit", "-qm", "executable index"]).await;
+        git_ok(&repo, &["config", "core.filemode", "true"]).await;
+        std::fs::write(dir.join("changed"), b"changed\0content").unwrap();
+        HASH_SPAWNS.with(|n| n.set(0));
+        let stats = git_working_line_stats(repo.clone()).await.unwrap();
+        assert_binary_kind(&stats.unstaged, "mode", Some(BinaryKind::Mode));
+        assert_binary_kind(&stats.unstaged, "changed", None);
+        assert_eq!(HASH_SPAWNS.with(|n| n.get()), 1);
+
+        let raw = git_ok(
+            &repo,
+            &[
+                "diff",
+                "--no-ext-diff",
+                "--raw",
+                "--no-abbrev",
+                "--numstat",
+                "-z",
+            ],
+        )
+        .await;
+        let (mut rows, records) = raw_numstat_rows(&raw);
+        let candidates: Vec<_> = rows
+            .iter()
+            .enumerate()
+            .map(|(i, row)| (i, records[row.path.as_str()].old_id))
+            .collect();
+        std::fs::remove_file(dir.join("changed")).unwrap();
+        hash_mode_candidates(&repo, &mut rows, &candidates).await;
+        assert!(rows.iter().all(|row| row.binary_kind.is_none()));
+
+        std::fs::File::create(dir.join("mode"))
+            .unwrap()
+            .set_len(MODE_PROOF_MAX_BYTES + 1)
+            .unwrap();
+        HASH_SPAWNS.with(|n| n.set(0));
+        let stats = git_working_line_stats(repo.clone()).await.unwrap();
+        assert_binary_kind(&stats.unstaged, "mode", None);
+        assert_eq!(HASH_SPAWNS.with(|n| n.get()), 0);
+
+        git_ok(&repo, &["config", "core.autocrlf", "true"]).await;
+        std::fs::write(dir.join("crlf"), "one\r\ntwo\r\n").unwrap();
+        git_ok(&repo, &["add", "crlf"]).await;
+        git_ok(&repo, &["update-index", "--chmod=+x", "crlf"]).await;
+        let index = git_ok(&repo, &["rev-parse", ":crlf"]).await;
+        let filtered = run_git_input(
+            Some(&repo),
+            &["hash-object", "--stdin-paths"],
+            Some("crlf\n"),
+            TEST_GIT_HANG_GUARD,
+        )
+        .await
+        .unwrap();
+        assert_eq!(filtered.stdout_lossy().trim(), index.trim());
+        HASH_SPAWNS.with(|n| n.set(0));
+        let stats = git_working_line_stats(repo.clone()).await.unwrap();
+        let text = stats
+            .unstaged
+            .iter()
+            .find(|row| row.path == "crlf")
+            .unwrap();
+        assert!(!text.is_binary);
+        assert_eq!(text.binary_kind, None);
+        assert_eq!(HASH_SPAWNS.with(|n| n.get()), 0);
+
+        // `-diff` makes the row binary while leaving the CRLF conversion on (the
+        // `binary` macro would also unset `text`), so only a filtered hash proves it.
+        let info = dir.join(".git").join("info");
+        std::fs::create_dir_all(&info).unwrap();
+        std::fs::write(info.join("attributes"), "crlf-bin -diff\n").unwrap();
+        std::fs::write(dir.join("crlf-bin"), "one\r\ntwo\r\n").unwrap();
+        git_ok(&repo, &["add", "crlf-bin"]).await;
+        git_ok(&repo, &["update-index", "--chmod=+x", "crlf-bin"]).await;
+        let blob = git_ok(&repo, &["cat-file", "-p", ":crlf-bin"]).await;
+        assert_eq!(blob, "one\ntwo\n");
+        HASH_SPAWNS.with(|n| n.set(0));
+        let stats = git_working_line_stats(repo).await.unwrap();
+        assert_binary_kind(&stats.unstaged, "crlf-bin", Some(BinaryKind::Mode));
+        assert_eq!(HASH_SPAWNS.with(|n| n.get()), 1);
+    }
+
+    #[tokio::test]
+    async fn unstaged_mode_candidates_exclude_non_files_and_unrepresentable_names() {
+        let (_tmp, dir, repo) = init_line_stats_repo("gd-mode-exclusions-").await;
+        // Every path exists on disk, so each arm is excluded only by its own predicate.
+        let names = [
+            "regular",
+            "lossy\u{fffd}",
+            #[cfg(unix)]
+            "line\nname",
+        ];
+        for name in names {
+            std::fs::write(dir.join(name), b"\0binary").unwrap();
+        }
+        std::fs::create_dir(dir.join("folder")).unwrap();
+        let id = "a".repeat(64);
+        let zero = "0".repeat(64);
+        for (old_mode, new_mode, path) in [
+            ("120000", "100755", "regular"),
+            ("100644", "160000", "regular"),
+            #[cfg(unix)]
+            ("100644", "100755", "line\nname"),
+            ("100644", "100755", "lossy\u{fffd}"),
+            ("100644", "100755", "folder"),
+        ] {
+            let raw = format!(":{old_mode} {new_mode} {id} {zero} M\0{path}\0-\t-\t{path}\0");
+            let (mut rows, records) = raw_numstat_rows(&raw);
+            HASH_SPAWNS.with(|n| n.set(0));
+            prove_unstaged_modes(&repo, &mut rows, &records).await;
+            assert_eq!(rows[0].binary_kind, None, "{path:?}");
+            assert_eq!(HASH_SPAWNS.with(|n| n.get()), 0, "{path:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn unstaged_mode_proof_skips_files_past_the_remaining_budget() {
+        let (_tmp, dir, repo) = init_line_stats_repo("gd-mode-batch-budget-").await;
+        git_ok(&repo, &["config", "core.filemode", "false"]).await;
+        for (name, len) in [
+            ("a-first", MODE_PROOF_MAX_BYTES / 2 + 1),
+            ("b-over-budget", MODE_PROOF_MAX_BYTES / 2 + 1),
+            ("c-later", 1),
+        ] {
+            std::fs::File::create(dir.join(name))
+                .unwrap()
+                .set_len(len)
+                .unwrap();
+        }
+        git_ok(&repo, &["add", "-A"]).await;
+        git_ok(
+            &repo,
+            &[
+                "update-index",
+                "--chmod=+x",
+                "a-first",
+                "b-over-budget",
+                "c-later",
+            ],
+        )
+        .await;
+        git_ok(&repo, &["commit", "-qm", "executable binaries"]).await;
+        git_ok(&repo, &["config", "core.filemode", "true"]).await;
+        HASH_SPAWNS.with(|n| n.set(0));
+        let stats = git_working_line_stats(repo).await.unwrap();
+        assert_binary_kind(&stats.unstaged, "a-first", Some(BinaryKind::Mode));
+        assert_binary_kind(&stats.unstaged, "b-over-budget", None);
+        assert_binary_kind(&stats.unstaged, "c-later", Some(BinaryKind::Mode));
+        assert_eq!(HASH_SPAWNS.with(|n| n.get()), 1);
+    }
 
     #[test]
     fn parses_numstat_with_rename_and_binary() {
@@ -1440,13 +2251,15 @@ mod tests {
             vec!["config", "user.email", "t@t.local"],
             vec!["config", "user.name", "T"],
         ] {
-            run_git(Some(&repo), &args, DEFAULT_TIMEOUT).await.unwrap();
+            run_git(Some(&repo), &args, TEST_GIT_HANG_GUARD)
+                .await
+                .unwrap();
         }
         std::fs::write(dir.join("seed.txt"), "seed\n").unwrap();
-        run_git(Some(&repo), &["add", "-A"], DEFAULT_TIMEOUT)
+        run_git(Some(&repo), &["add", "-A"], TEST_GIT_HANG_GUARD)
             .await
             .unwrap();
-        run_git(Some(&repo), &["commit", "-qm", "seed"], DEFAULT_TIMEOUT)
+        run_git(Some(&repo), &["commit", "-qm", "seed"], TEST_GIT_HANG_GUARD)
             .await
             .unwrap();
 
@@ -1455,7 +2268,7 @@ mod tests {
         std::fs::write(dir.join("notes.md"), "root\n").unwrap();
         std::fs::write(dir.join("docs").join("notes.md"), "nested\n").unwrap();
         std::fs::write(dir.join("app.rs"), "fn main() {}\n").unwrap();
-        run_git(Some(&repo), &["add", "-A"], DEFAULT_TIMEOUT)
+        run_git(Some(&repo), &["add", "-A"], TEST_GIT_HANG_GUARD)
             .await
             .unwrap();
 
@@ -1521,7 +2334,9 @@ mod tests {
             vec!["config", "core.excludesFile", ""],
             vec!["config", "core.attributesFile", ""],
         ] {
-            run_git(Some(&repo), &args, DEFAULT_TIMEOUT).await.unwrap();
+            run_git(Some(&repo), &args, TEST_GIT_HANG_GUARD)
+                .await
+                .unwrap();
         }
         // An `init.templateDir` can seed both of these into every `git init`: rules in
         // `info/exclude` would join `--exclude-standard`, and `info/attributes`
@@ -1540,10 +2355,10 @@ mod tests {
         if attribute_driver {
             std::fs::write(dir.join(".gitattributes"), "*.txt diff=marker\n").unwrap();
         }
-        run_git(Some(&repo), &["add", "-A"], DEFAULT_TIMEOUT)
+        run_git(Some(&repo), &["add", "-A"], TEST_GIT_HANG_GUARD)
             .await
             .unwrap();
-        run_git(Some(&repo), &["commit", "-qm", "seed"], DEFAULT_TIMEOUT)
+        run_git(Some(&repo), &["commit", "-qm", "seed"], TEST_GIT_HANG_GUARD)
             .await
             .unwrap();
         let config = if attribute_driver {
@@ -1554,14 +2369,14 @@ mod tests {
         run_git(
             Some(&repo),
             &["config", config, "echo EXTDIFF-RAN"],
-            DEFAULT_TIMEOUT,
+            TEST_GIT_HANG_GUARD,
         )
         .await
         .unwrap();
         std::fs::write(dir.join("tracked.txt"), "after\n").unwrap();
         std::fs::write(dir.join("untracked.txt"), "new\n").unwrap();
 
-        let control = run_git(Some(&repo), &["diff", "--no-color"], DEFAULT_TIMEOUT)
+        let control = run_git(Some(&repo), &["diff", "--no-color"], TEST_GIT_HANG_GUARD)
             .await
             .unwrap();
         assert!(control.stdout_lossy().contains("EXTDIFF-RAN"));
@@ -1571,27 +2386,27 @@ mod tests {
             let untracked_control = run_git_raw(
                 Some(&repo),
                 &["diff", "--no-index", "--", "/dev/null", "untracked.txt"],
-                DEFAULT_TIMEOUT,
+                TEST_GIT_HANG_GUARD,
             )
             .await
             .unwrap();
             assert!(untracked_control.stdout_lossy().contains("EXTDIFF-RAN"));
         }
         for (path, untracked) in [("tracked.txt", false), ("untracked.txt", true)] {
-            let diff = git_diff_file(repo.clone(), path.into(), false, untracked)
+            let diff = git_diff_file(repo.clone(), path.into(), false, untracked, None)
                 .await
                 .unwrap();
             assert!(diff.text.contains("diff --git"), "{}", diff.text);
             assert!(!diff.text.contains("EXTDIFF-RAN"), "{}", diff.text);
         }
 
-        run_git(Some(&repo), &["add", "tracked.txt"], DEFAULT_TIMEOUT)
+        run_git(Some(&repo), &["add", "tracked.txt"], TEST_GIT_HANG_GUARD)
             .await
             .unwrap();
         let staged_control = run_git(
             Some(&repo),
             &["diff", "--cached", "--no-color"],
-            DEFAULT_TIMEOUT,
+            TEST_GIT_HANG_GUARD,
         )
         .await
         .unwrap();
@@ -1608,14 +2423,14 @@ mod tests {
             run_git(
                 Some(&repo),
                 &["config", "diff.marker.trustExitCode", "true"],
-                DEFAULT_TIMEOUT,
+                TEST_GIT_HANG_GUARD,
             )
             .await
             .unwrap();
             let control = run_git_raw(
                 Some(&repo),
                 &["diff", "--cached", "--quiet"],
-                DEFAULT_TIMEOUT,
+                TEST_GIT_HANG_GUARD,
             )
             .await
             .unwrap();
@@ -1623,7 +2438,7 @@ mod tests {
             let guarded = run_git_raw(
                 Some(&repo),
                 &["diff", "--no-ext-diff", "--cached", "--quiet"],
-                DEFAULT_TIMEOUT,
+                TEST_GIT_HANG_GUARD,
             )
             .await
             .unwrap();
@@ -1654,11 +2469,13 @@ mod tests {
     ) {
         let mut args = vec!["add", "-A", "--"];
         args.extend(names);
-        run_git(Some(repo), &args, DEFAULT_TIMEOUT).await.unwrap();
+        run_git(Some(repo), &args, TEST_GIT_HANG_GUARD)
+            .await
+            .unwrap();
         let staged = run_git(
             Some(repo),
             &["diff", "--cached", "--numstat", "-z"],
-            DEFAULT_TIMEOUT,
+            TEST_GIT_HANG_GUARD,
         )
         .await
         .unwrap()
@@ -1690,16 +2507,16 @@ mod tests {
         let (_tmp, dir, repo) = init_line_stats_repo("gd-line-stats-test-").await;
 
         std::fs::write(dir.join("file.txt"), "a\nb\nc\n").unwrap();
-        run_git(Some(&repo), &["add", "-A"], DEFAULT_TIMEOUT)
+        run_git(Some(&repo), &["add", "-A"], TEST_GIT_HANG_GUARD)
             .await
             .unwrap();
-        run_git(Some(&repo), &["commit", "-qm", "seed"], DEFAULT_TIMEOUT)
+        run_git(Some(&repo), &["commit", "-qm", "seed"], TEST_GIT_HANG_GUARD)
             .await
             .unwrap();
 
         // Stage a 2-line append (index vs HEAD = +2 -0)...
         std::fs::write(dir.join("file.txt"), "a\nb\nc\nd\ne\n").unwrap();
-        run_git(Some(&repo), &["add", "file.txt"], DEFAULT_TIMEOUT)
+        run_git(Some(&repo), &["add", "file.txt"], TEST_GIT_HANG_GUARD)
             .await
             .unwrap();
         // ...then edit further in the worktree (worktree vs index = +3 -1).
@@ -1832,15 +2649,17 @@ mod tests {
             // does. A lone `auto` would pass whether or not it clears anything.
             vec!["config", "--add", "diff.binauto.binary", "auto"],
         ] {
-            run_git(Some(&repo), &args, DEFAULT_TIMEOUT).await.unwrap();
+            run_git(Some(&repo), &args, TEST_GIT_HANG_GUARD)
+                .await
+                .unwrap();
         }
-        run_git(Some(&repo), &["add", "-A"], DEFAULT_TIMEOUT)
+        run_git(Some(&repo), &["add", "-A"], TEST_GIT_HANG_GUARD)
             .await
             .unwrap();
         run_git(
             Some(&repo),
             &["commit", "-qm", "attributes"],
-            DEFAULT_TIMEOUT,
+            TEST_GIT_HANG_GUARD,
         )
         .await
         .unwrap();
@@ -1940,17 +2759,17 @@ mod tests {
         run_git(
             Some(&repo),
             &["config", "filter.fake.clean", "cat"],
-            DEFAULT_TIMEOUT,
+            TEST_GIT_HANG_GUARD,
         )
         .await
         .unwrap();
-        run_git(Some(&repo), &["add", "-A"], DEFAULT_TIMEOUT)
+        run_git(Some(&repo), &["add", "-A"], TEST_GIT_HANG_GUARD)
             .await
             .unwrap();
         run_git(
             Some(&repo),
             &["commit", "-qm", "attributes"],
-            DEFAULT_TIMEOUT,
+            TEST_GIT_HANG_GUARD,
         )
         .await
         .unwrap();
@@ -2327,7 +3146,7 @@ mod tests {
         let listed = run_git(
             Some(&repo),
             &["ls-files", "--others", "--exclude-standard", "-z"],
-            DEFAULT_TIMEOUT,
+            TEST_GIT_HANG_GUARD,
         )
         .await
         .unwrap()
@@ -2356,19 +3175,19 @@ mod tests {
         run_git(
             Some(&repo),
             &["config", "core.bigFileThreshold", "1k"],
-            DEFAULT_TIMEOUT,
+            TEST_GIT_HANG_GUARD,
         )
         .await
         .unwrap();
 
         std::fs::write(dir.join(".gitattributes"), "*.forced diff\n").unwrap();
-        run_git(Some(&repo), &["add", "-A"], DEFAULT_TIMEOUT)
+        run_git(Some(&repo), &["add", "-A"], TEST_GIT_HANG_GUARD)
             .await
             .unwrap();
         run_git(
             Some(&repo),
             &["commit", "-qm", "attributes"],
-            DEFAULT_TIMEOUT,
+            TEST_GIT_HANG_GUARD,
         )
         .await
         .unwrap();
@@ -2424,7 +3243,7 @@ mod tests {
         run_git(
             Some(&nested.to_string_lossy()),
             &["init", "-q"],
-            DEFAULT_TIMEOUT,
+            TEST_GIT_HANG_GUARD,
         )
         .await
         .unwrap();
@@ -2436,7 +3255,7 @@ mod tests {
         let listed = run_git(
             Some(&repo),
             &["ls-files", "--others", "--exclude-standard", "-z"],
-            DEFAULT_TIMEOUT,
+            TEST_GIT_HANG_GUARD,
         )
         .await
         .unwrap()
@@ -2465,13 +3284,13 @@ mod tests {
         let (_tmp, dir, repo) = init_line_stats_repo("gd-line-stats-ignored-test-").await;
 
         std::fs::write(dir.join(".gitignore"), "ignored.txt\n").unwrap();
-        run_git(Some(&repo), &["add", "-A"], DEFAULT_TIMEOUT)
+        run_git(Some(&repo), &["add", "-A"], TEST_GIT_HANG_GUARD)
             .await
             .unwrap();
         run_git(
             Some(&repo),
             &["commit", "-qm", "ignore rules"],
-            DEFAULT_TIMEOUT,
+            TEST_GIT_HANG_GUARD,
         )
         .await
         .unwrap();
@@ -2497,7 +3316,7 @@ mod tests {
         let (_tmp, dir, repo) = init_line_stats_repo("gd-line-stats-unborn-test-").await;
 
         std::fs::write(dir.join("new.txt"), "one\ntwo\n").unwrap();
-        run_git(Some(&repo), &["add", "-A"], DEFAULT_TIMEOUT)
+        run_git(Some(&repo), &["add", "-A"], TEST_GIT_HANG_GUARD)
             .await
             .unwrap();
 
@@ -2521,10 +3340,10 @@ mod tests {
         let (_tmp, dir, repo) = init_line_stats_repo("gd-line-stats-conflict-test-").await;
 
         std::fs::write(dir.join("file.txt"), "a\nb\nc\n").unwrap();
-        run_git(Some(&repo), &["add", "-A"], DEFAULT_TIMEOUT)
+        run_git(Some(&repo), &["add", "-A"], TEST_GIT_HANG_GUARD)
             .await
             .unwrap();
-        run_git(Some(&repo), &["commit", "-qm", "seed"], DEFAULT_TIMEOUT)
+        run_git(Some(&repo), &["commit", "-qm", "seed"], TEST_GIT_HANG_GUARD)
             .await
             .unwrap();
 
@@ -2534,24 +3353,34 @@ mod tests {
             vec!["checkout", "-q", "-b", "mine"],
             vec!["checkout", "-q", "-b", "other", "mine"],
         ] {
-            run_git(Some(&repo), &args, DEFAULT_TIMEOUT).await.unwrap();
+            run_git(Some(&repo), &args, TEST_GIT_HANG_GUARD)
+                .await
+                .unwrap();
         }
         std::fs::write(dir.join("file.txt"), "a\nOTHER\nc\n").unwrap();
-        run_git(Some(&repo), &["add", "-A"], DEFAULT_TIMEOUT)
+        run_git(Some(&repo), &["add", "-A"], TEST_GIT_HANG_GUARD)
             .await
             .unwrap();
-        run_git(Some(&repo), &["commit", "-qm", "other"], DEFAULT_TIMEOUT)
-            .await
-            .unwrap();
+        run_git(
+            Some(&repo),
+            &["commit", "-qm", "other"],
+            TEST_GIT_HANG_GUARD,
+        )
+        .await
+        .unwrap();
 
-        run_git(Some(&repo), &["checkout", "-q", "mine"], DEFAULT_TIMEOUT)
-            .await
-            .unwrap();
+        run_git(
+            Some(&repo),
+            &["checkout", "-q", "mine"],
+            TEST_GIT_HANG_GUARD,
+        )
+        .await
+        .unwrap();
         std::fs::write(dir.join("file.txt"), "a\nMINE\nc\n").unwrap();
-        run_git(Some(&repo), &["add", "-A"], DEFAULT_TIMEOUT)
+        run_git(Some(&repo), &["add", "-A"], TEST_GIT_HANG_GUARD)
             .await
             .unwrap();
-        run_git(Some(&repo), &["commit", "-qm", "mine"], DEFAULT_TIMEOUT)
+        run_git(Some(&repo), &["commit", "-qm", "mine"], TEST_GIT_HANG_GUARD)
             .await
             .unwrap();
 
@@ -2561,7 +3390,7 @@ mod tests {
         let merge = run_git_raw(
             Some(&repo),
             &["merge", "--no-edit", "other"],
-            DEFAULT_TIMEOUT,
+            TEST_GIT_HANG_GUARD,
         )
         .await
         .unwrap();
@@ -2660,7 +3489,11 @@ mod tests {
         let repo = dir.to_string_lossy().into_owned();
         let git = |args: Vec<&'static str>| {
             let repo = repo.clone();
-            async move { run_git(Some(&repo), &args, DEFAULT_TIMEOUT).await.unwrap() }
+            async move {
+                run_git(Some(&repo), &args, TEST_GIT_HANG_GUARD)
+                    .await
+                    .unwrap()
+            }
         };
 
         git(vec!["init"]).await;
@@ -2682,7 +3515,7 @@ mod tests {
             Some(&repo),
             &["apply", "--whitespace=nowarn", "--recount", "--cached", "-"],
             Some(&patch),
-            DEFAULT_TIMEOUT,
+            TEST_GIT_HANG_GUARD,
         )
         .await
         .unwrap();
@@ -2710,7 +3543,11 @@ mod tests {
         let repo = dir.to_string_lossy().into_owned();
         let git = |args: Vec<&'static str>| {
             let repo = repo.clone();
-            async move { run_git(Some(&repo), &args, DEFAULT_TIMEOUT).await.unwrap() }
+            async move {
+                run_git(Some(&repo), &args, TEST_GIT_HANG_GUARD)
+                    .await
+                    .unwrap()
+            }
         };
 
         git(vec!["init"]).await;
@@ -2744,7 +3581,7 @@ mod tests {
             Some(&repo),
             &["apply", "--whitespace=nowarn", "--recount", "--cached", "-"],
             Some(&patch),
-            DEFAULT_TIMEOUT,
+            TEST_GIT_HANG_GUARD,
         )
         .await
         .unwrap();
@@ -2787,7 +3624,11 @@ mod tests {
         let repo = dir.to_string_lossy().into_owned();
         let git = |args: Vec<&'static str>| {
             let repo = repo.clone();
-            async move { run_git(Some(&repo), &args, DEFAULT_TIMEOUT).await.unwrap() }
+            async move {
+                run_git(Some(&repo), &args, TEST_GIT_HANG_GUARD)
+                    .await
+                    .unwrap()
+            }
         };
 
         git(vec!["init"]).await;
@@ -2819,7 +3660,7 @@ mod tests {
             Some(&repo),
             &["apply", "--whitespace=nowarn", "--recount", "--cached", "--reverse", "-"],
             Some(&patch),
-            DEFAULT_TIMEOUT,
+            TEST_GIT_HANG_GUARD,
         )
         .await
         .unwrap();
@@ -2865,7 +3706,11 @@ mod tests {
         let repo = dir.to_string_lossy().into_owned();
         let git = |args: Vec<&'static str>| {
             let repo = repo.clone();
-            async move { run_git(Some(&repo), &args, DEFAULT_TIMEOUT).await.unwrap() }
+            async move {
+                run_git(Some(&repo), &args, TEST_GIT_HANG_GUARD)
+                    .await
+                    .unwrap()
+            }
         };
 
         git(vec!["init"]).await;
@@ -2893,7 +3738,7 @@ mod tests {
             Some(&repo),
             &["apply", "--whitespace=nowarn", "--cached", "-"],
             Some(&patch),
-            DEFAULT_TIMEOUT,
+            TEST_GIT_HANG_GUARD,
         )
         .await
         .unwrap();
@@ -2908,7 +3753,7 @@ mod tests {
             Some(&repo),
             &["apply", "--whitespace=nowarn", "--cached", "--reverse", "-"],
             Some(&patch),
-            DEFAULT_TIMEOUT,
+            TEST_GIT_HANG_GUARD,
         )
         .await
         .unwrap();
@@ -2930,7 +3775,11 @@ mod tests {
         let repo = dir.to_string_lossy().into_owned();
         let git = |args: Vec<&'static str>| {
             let repo = repo.clone();
-            async move { run_git(Some(&repo), &args, DEFAULT_TIMEOUT).await.unwrap() }
+            async move {
+                run_git(Some(&repo), &args, TEST_GIT_HANG_GUARD)
+                    .await
+                    .unwrap()
+            }
         };
 
         git(vec!["init"]).await;
@@ -2952,7 +3801,7 @@ mod tests {
         )
         .unwrap();
 
-        let diff = git_session_file_diff(repo.clone(), "file.txt".into(), base.clone())
+        let diff = git_session_file_diff(repo.clone(), "file.txt".into(), base.clone(), None)
             .await
             .unwrap();
         assert!(diff.text.contains("FROM COMMITTED TURN"), "{}", diff.text);
@@ -2961,7 +3810,7 @@ mod tests {
 
         // A brand-new untracked file surfaces as a full add (the fallback path).
         std::fs::write(dir.join("new.txt"), "hello new file\n").unwrap();
-        let added = git_session_file_diff(repo.clone(), "new.txt".into(), base)
+        let added = git_session_file_diff(repo.clone(), "new.txt".into(), base, None)
             .await
             .unwrap();
         assert!(added.text.contains("+hello new file"), "{}", added.text);
@@ -2985,12 +3834,16 @@ mod tests {
             b"<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"9000\" height=\"9000\"/>",
         )
         .unwrap();
-        run_git(Some(&repo), &["add", "-A"], DEFAULT_TIMEOUT)
+        run_git(Some(&repo), &["add", "-A"], TEST_GIT_HANG_GUARD)
             .await
             .unwrap();
-        run_git(Some(&repo), &["commit", "-qm", "fixtures"], DEFAULT_TIMEOUT)
-            .await
-            .unwrap();
+        run_git(
+            Some(&repo),
+            &["commit", "-qm", "fixtures"],
+            TEST_GIT_HANG_GUARD,
+        )
+        .await
+        .unwrap();
         (tmp, dir, repo)
     }
 
@@ -3004,13 +3857,14 @@ mod tests {
         // refused by the area cap alone.
         for name in ["bomb.png", "area.png"] {
             for rev in [None, Some("HEAD".to_string())] {
-                let got = git_file_base64(repo.clone(), rev.clone(), name.into())
+                let got = git_file_base64(repo.clone(), rev.clone(), name.into(), None)
                     .await
                     .unwrap()
                     .expect("the file exists on both paths");
                 assert!(got.too_large, "{name} at {rev:?} must be refused");
                 assert_eq!(got.base64, None, "{name} must not ship its bytes");
                 assert_eq!(got.mime.as_deref(), Some("image/png"));
+                assert_eq!(got.size, None);
             }
         }
     }
@@ -3021,15 +3875,16 @@ mod tests {
     async fn the_sniffed_type_wins_over_the_file_extension() {
         let (_tmp, _dir, repo) = init_preview_repo().await;
         for rev in [None, Some("HEAD".to_string())] {
-            let ok = git_file_base64(repo.clone(), rev.clone(), "ok.png".into())
+            let ok = git_file_base64(repo.clone(), rev.clone(), "ok.png".into(), None)
                 .await
                 .unwrap()
                 .unwrap();
             assert!(!ok.too_large);
+            assert_eq!(ok.size, Some(png_fixture(1200, 630).len() as u64));
             assert_eq!(ok.mime.as_deref(), Some("image/png"));
             assert!(ok.base64.is_some());
 
-            let lying = git_file_base64(repo.clone(), rev.clone(), "lying.png".into())
+            let lying = git_file_base64(repo.clone(), rev.clone(), "lying.png".into(), None)
                 .await
                 .unwrap()
                 .unwrap();
@@ -3038,7 +3893,7 @@ mod tests {
 
             // SVG has no header raster to gate, so its declared 9000x9000 is not a
             // decode the caps can bound — it ships, byte-bound, and typeless.
-            let svg = git_file_base64(repo.clone(), rev.clone(), "icon.svg".into())
+            let svg = git_file_base64(repo.clone(), rev.clone(), "icon.svg".into(), None)
                 .await
                 .unwrap()
                 .unwrap();
@@ -3062,7 +3917,7 @@ mod tests {
         assert_eq!(sniff_image(&bytes), None);
 
         for rev in [None, Some("HEAD".to_string())] {
-            let got = git_file_base64(repo.clone(), rev.clone(), "stuffed.jpg".into())
+            let got = git_file_base64(repo.clone(), rev.clone(), "stuffed.jpg".into(), None)
                 .await
                 .unwrap()
                 .expect("the file exists on both paths");
@@ -3072,7 +3927,7 @@ mod tests {
 
         // The control that keeps the refusal from swallowing everything typeless: bytes
         // with no raster magic still ship, bounded by the byte cap alone.
-        let svg = git_file_base64(repo.clone(), None, "icon.svg".into())
+        let svg = git_file_base64(repo.clone(), None, "icon.svg".into(), None)
             .await
             .unwrap()
             .unwrap();
@@ -3086,16 +3941,17 @@ mod tests {
     async fn the_byte_cap_refuses_and_a_missing_file_is_still_none() {
         let (_tmp, dir, repo) = init_preview_repo().await;
         std::fs::write(dir.join("huge.bin"), vec![0u8; IMAGE_MAX_BYTES + 1]).unwrap();
-        let huge = git_file_base64(repo.clone(), None, "huge.bin".into())
+        let huge = git_file_base64(repo.clone(), None, "huge.bin".into(), None)
             .await
             .unwrap()
             .expect("an over-cap file is a refusal, not an absence");
         assert!(huge.too_large);
+        assert_eq!(huge.size, Some(IMAGE_MAX_BYTES as u64 + 1));
         assert_eq!(huge.base64, None);
         assert_eq!(huge.mime, None);
 
         for rev in [None, Some("HEAD".to_string())] {
-            assert!(git_file_base64(repo.clone(), rev, "nope.png".into())
+            assert!(git_file_base64(repo.clone(), rev, "nope.png".into(), None)
                 .await
                 .unwrap()
                 .is_none());
@@ -3155,7 +4011,7 @@ mod tests {
         let outside = tmp.path().join("outside.png");
         std::fs::write(&outside, png_fixture(16, 16)).unwrap();
 
-        let inside = git_file_base64(repo.clone(), None, "inside.png".into())
+        let inside = git_file_base64(repo.clone(), None, "inside.png".into(), None)
             .await
             .unwrap()
             .expect("a file inside the repo reads");
@@ -3166,7 +4022,7 @@ mod tests {
             "sub/../../outside.png".to_string(),
             outside.to_string_lossy().into_owned(),
         ] {
-            let err = git_file_base64(repo.clone(), None, escape.clone())
+            let err = git_file_base64(repo.clone(), None, escape.clone(), None)
                 .await
                 .expect_err("an escaping path is refused, not read");
             assert!(
@@ -3176,28 +4032,734 @@ mod tests {
         }
     }
 
+    fn reset_preview_spawns() {
+        PROBE_SPAWNS.with(|n| n.set(0));
+        SHOW_SPAWNS.with(|n| n.set(0));
+        VERIFY_SPAWNS.with(|n| n.set(0));
+        TYPE_SPAWNS.with(|n| n.set(0));
+    }
+
+    fn type_spawns() -> usize {
+        TYPE_SPAWNS.with(|n| n.get())
+    }
+
+    fn assert_preview_spawns(probe: usize, show: usize, verify: usize) {
+        assert_eq!(
+            (
+                PROBE_SPAWNS.with(|n| n.get()),
+                SHOW_SPAWNS.with(|n| n.get()),
+                VERIFY_SPAWNS.with(|n| n.get()),
+            ),
+            (probe, show, verify)
+        );
+    }
+
+    async fn assert_preview_bytes(repo: &str, path: &str, expected: &[u8]) {
+        use base64::Engine;
+        let got = git_file_base64(repo.into(), None, path.into(), None)
+            .await
+            .unwrap()
+            .expect("in-repo control exists");
+        assert!(!got.too_large);
+        assert_eq!(
+            got.base64,
+            Some(base64::engine::general_purpose::STANDARD.encode(expected))
+        );
+    }
+
+    async fn assert_preview_refused(repo: &str, path: &str, outside: &[u8], reason: &str) {
+        use base64::Engine;
+        let result = git_file_base64(repo.into(), None, path.into(), None).await;
+        if let Ok(Some(bytes)) = &result {
+            assert_ne!(
+                bytes.base64,
+                Some(base64::engine::general_purpose::STANDARD.encode(outside)),
+                "outside sentinel must never be returned"
+            );
+        }
+        let err = result.expect_err("the guard must refuse, not return absence or bytes");
+        assert!(
+            matches!(&err, AppError::InvalidArgument(message) if message.contains(reason)),
+            "{path}: {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn preview_size_probe_preserves_row_spawns_and_bounds_document_reads() {
+        use base64::Engine;
+        let (_tmp, dir, repo) = init_preview_repo().await;
+        std::fs::File::create(dir.join("huge.bin"))
+            .unwrap()
+            .set_len(IMAGE_MAX_BYTES as u64 + 1)
+            .unwrap();
+        git_ok(&repo, &["add", "--", "huge.bin"]).await;
+        git_ok(&repo, &["commit", "-qm", "large blob"]).await;
+
+        for probe_size in [None, Some(false), Some(true)] {
+            reset_preview_spawns();
+            let got = git_file_base64(
+                repo.clone(),
+                Some("HEAD".into()),
+                "huge.bin".into(),
+                probe_size,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert!(got.too_large);
+            assert_eq!(got.base64, None);
+            assert_eq!(got.mime, None);
+            let probe = usize::from(probe_size == Some(true));
+            assert_preview_spawns(probe, 1 - probe, 0);
+            assert_eq!(type_spawns(), probe, "only an over-cap probe asks the type");
+            assert_eq!(got.size, Some(IMAGE_MAX_BYTES as u64 + 1));
+
+            reset_preview_spawns();
+            let got = git_file_base64(
+                repo.clone(),
+                Some("HEAD".into()),
+                "ok.png".into(),
+                probe_size,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert!(!got.too_large);
+            assert_eq!(got.mime.as_deref(), Some("image/png"));
+            assert_eq!(
+                got.base64,
+                Some(base64::engine::general_purpose::STANDARD.encode(png_fixture(1200, 630)))
+            );
+            assert_preview_spawns(probe, 1, 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn preview_rev_failures_distinguish_absent_paths_and_ancestors_from_bad_revs() {
+        let (_tmp, _dir, repo) = init_preview_repo().await;
+        let root = git_ok(&repo, &["rev-parse", "HEAD"]).await;
+        for probe_size in [None, Some(true)] {
+            let probe = usize::from(probe_size == Some(true));
+            for (rev, path, verify) in [
+                ("HEAD".to_string(), "absent.png", 0),
+                (":0".to_string(), "absent.png", 0),
+                (format!("{}~1", root.trim()), "ok.png", 1),
+                (format!("{}^", root.trim()), "ok.png", 1),
+                ("HEAD~5".to_string(), "ok.png", 1),
+                ("HEAD~1^2~".to_string(), "ok.png", 1),
+            ] {
+                reset_preview_spawns();
+                assert!(
+                    git_file_base64(repo.clone(), Some(rev.clone()), path.into(), probe_size)
+                        .await
+                        .unwrap_or_else(|e| panic!("{rev}:{path}: {e:?}"))
+                        .is_none()
+                );
+                assert_preview_spawns(probe, 1 - probe, verify);
+            }
+            for (rev, verify) in [("bogus~1", 1), ("bogus", 0)] {
+                reset_preview_spawns();
+                let err =
+                    git_file_base64(repo.clone(), Some(rev.into()), "ok.png".into(), probe_size)
+                        .await
+                        .unwrap_err();
+                assert!(matches!(err, AppError::Git { .. }), "{err:?}");
+                assert_preview_spawns(probe, 1 - probe, verify);
+            }
+        }
+        git_ok(&repo, &["rm", "--cached", "--", "ok.png"]).await;
+        for probe_size in [None, Some(true)] {
+            reset_preview_spawns();
+            assert!(
+                git_file_base64(repo.clone(), Some(":0".into()), "ok.png".into(), probe_size)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            let probe = usize::from(probe_size == Some(true));
+            assert_preview_spawns(probe, 1 - probe, 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn preview_on_disk_additions_are_absent_at_head_and_the_adding_commits_parent() {
+        let (_tmp, dir, repo) = init_preview_repo().await;
+        std::fs::write(dir.join("newimg.png"), png_fixture(16, 16)).unwrap();
+        git_ok(&repo, &["add", "--", "newimg.png"]).await;
+        for committed in [false, true] {
+            let rev = if committed {
+                git_ok(&repo, &["commit", "-qm", "add image"]).await;
+                let added = git_ok(&repo, &["rev-parse", "HEAD"]).await;
+                format!("{}~1", added.trim())
+            } else {
+                "HEAD".to_string()
+            };
+            assert!(dir.join("newimg.png").is_file());
+            for probe_size in [None, Some(true)] {
+                reset_preview_spawns();
+                assert!(git_file_base64(
+                    repo.clone(),
+                    Some(rev.clone()),
+                    "newimg.png".into(),
+                    probe_size
+                )
+                .await
+                .unwrap_or_else(|e| panic!("{rev}:newimg.png: {e:?}"))
+                .is_none());
+                let probe = usize::from(probe_size == Some(true));
+                assert_preview_spawns(probe, 1 - probe, 0);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn preview_unborn_head_is_absent_in_both_modes() {
+        let (_tmp, dir, repo) = init_line_stats_repo("gd-preview-unborn-").await;
+        std::fs::write(dir.join("ok.png"), png_fixture(16, 16)).unwrap();
+        git_ok(&repo, &["add", "--", "ok.png"]).await;
+        for probe_size in [None, Some(true)] {
+            reset_preview_spawns();
+            assert!(git_file_base64(
+                repo.clone(),
+                Some("HEAD".into()),
+                "ok.png".into(),
+                probe_size
+            )
+            .await
+            .unwrap()
+            .is_none());
+            let probe = usize::from(probe_size == Some(true));
+            assert_preview_spawns(probe, 1 - probe, 0);
+
+            reset_preview_spawns();
+            let staged =
+                git_file_base64(repo.clone(), Some(":0".into()), "ok.png".into(), probe_size)
+                    .await
+                    .unwrap()
+                    .unwrap();
+            assert!(staged.base64.is_some());
+            assert_preview_spawns(probe, 1, 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn preview_orphan_head_absence_does_not_hide_unrelated_bad_revs() {
+        let (_tmp, _dir, repo) = init_preview_repo().await;
+        let existing = git_ok(&repo, &["rev-parse", "HEAD"]).await;
+        git_ok(&repo, &["switch", "--orphan", "preview-orphan"]).await;
+        for probe_size in [None, Some(true)] {
+            let probe = usize::from(probe_size == Some(true));
+            for (rev, path) in [
+                ("HEAD", "a.png"),
+                ("HEAD~1", "a.png"),
+                ("HEAD~", "a.png"),
+                ("HEAD^", "a.png"),
+                ("@", "a.png"),
+                ("@~1^", "a.png"),
+                (existing.trim(), "missing.png"),
+            ] {
+                reset_preview_spawns();
+                assert!(
+                    git_file_base64(repo.clone(), Some(rev.into()), path.into(), probe_size)
+                        .await
+                        .unwrap_or_else(|e| panic!("{rev}:{path}: {e:?}"))
+                        .is_none()
+                );
+                assert_preview_spawns(probe, 1 - probe, 0);
+            }
+            for (rev, verify) in [("bogus", 0), ("bogus~1", 1)] {
+                reset_preview_spawns();
+                let err =
+                    git_file_base64(repo.clone(), Some(rev.into()), "a.png".into(), probe_size)
+                        .await
+                        .unwrap_err();
+                assert!(matches!(err, AppError::Git { .. }), "{rev}: {err:?}");
+                assert_preview_spawns(probe, 1 - probe, verify);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn preview_unmerged_stage_zero_is_absent_in_both_modes() {
+        let (_tmp, dir, repo) = init_preview_repo().await;
+        git_ok(&repo, &["checkout", "-qb", "preview-left"]).await;
+        std::fs::write(dir.join("icon.svg"), "left\n").unwrap();
+        git_ok(&repo, &["commit", "-qam", "left"]).await;
+        git_ok(&repo, &["checkout", "-qb", "preview-right", "HEAD~1"]).await;
+        std::fs::write(dir.join("icon.svg"), "right\n").unwrap();
+        git_ok(&repo, &["commit", "-qam", "right"]).await;
+        let merged = run_git_raw(
+            Some(&repo),
+            &["merge", "--no-edit", "preview-left"],
+            TEST_GIT_HANG_GUARD,
+        )
+        .await
+        .unwrap();
+        assert_eq!(merged.code, 1);
+        assert!(merged.stdout_lossy().contains("CONFLICT"));
+        for probe_size in [None, Some(true)] {
+            reset_preview_spawns();
+            assert!(git_file_base64(
+                repo.clone(),
+                Some(":0".into()),
+                "icon.svg".into(),
+                probe_size
+            )
+            .await
+            .unwrap()
+            .is_none());
+            let probe = usize::from(probe_size == Some(true));
+            assert_preview_spawns(probe, 1 - probe, 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn preview_worktree_absence_directory_and_size_are_distinct() {
+        let (_tmp, dir, repo) = init_preview_repo().await;
+        let outside = tempfile::tempdir().unwrap();
+        let sentinel = png_fixture(11, 13);
+        std::fs::write(outside.path().join("outside.png"), &sentinel).unwrap();
+        std::fs::create_dir(dir.join("folder.png")).unwrap();
+        std::fs::write(dir.join("folder.png/ok.png"), png_fixture(16, 16)).unwrap();
+        assert_preview_refused(&repo, "folder.png", &sentinel, "regular file").await;
+        assert_preview_bytes(&repo, "folder.png/ok.png", &png_fixture(16, 16)).await;
+        assert_preview_bytes(&repo, "ok.png", &png_fixture(1200, 630)).await;
+        for path in ["missing.png", "ok.png/x.png"] {
+            assert!(git_file_base64(repo.clone(), None, path.into(), None)
+                .await
+                .unwrap()
+                .is_none());
+        }
+        std::fs::File::create(dir.join("huge.png"))
+            .unwrap()
+            .set_len(IMAGE_MAX_BYTES as u64 + 1)
+            .unwrap();
+        for probe_size in [None, Some(true)] {
+            let got = git_file_base64(repo.clone(), None, "huge.png".into(), probe_size)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(got.too_large);
+            assert_eq!(got.base64, None);
+            assert_eq!(got.mime, None);
+        }
+        assert!(matches!(
+            read_preview_worktree(&repo, "huge.png", "huge.png").unwrap(),
+            PreviewRead::TooLarge(size) if size == IMAGE_MAX_BYTES as u64 + 1
+        ));
+    }
+
+    /// A revision read of a path that names a directory, or a submodule whose commit is
+    /// in this repository, finds no file there and answers `None`, never the listing or
+    /// log `git show` prints. A blob that only opens like one reads unchanged.
+    #[tokio::test]
+    async fn preview_rev_reads_of_a_directory_or_submodule_are_absent() {
+        use base64::Engine;
+        let (_tmp, dir, repo) = init_preview_repo().await;
+        std::fs::write(dir.join("tree.txt"), "tree 0123:x\n\na.txt\n").unwrap();
+        std::fs::write(dir.join("commit.txt"), "commit 0123\nAuthor: T\n").unwrap();
+        std::fs::create_dir(dir.join("icon.png")).unwrap();
+        std::fs::write(dir.join("icon.png").join("a.txt"), "a\n").unwrap();
+        let base = commit_all(&repo, "a directory").await;
+        std::fs::remove_dir_all(dir.join("icon.png")).unwrap();
+        std::fs::write(dir.join("icon.png"), png_fixture(16, 16)).unwrap();
+        let head = commit_all(&repo, "a file replaces it").await;
+        let svg = git_ok(&repo, &["rev-parse", "HEAD:icon.svg"]).await;
+        std::fs::write(dir.join("lost.txt"), "lost\n").unwrap();
+        let lost = git_ok(&repo, &["hash-object", "-w", "--", "lost.txt"]).await;
+        let lost = lost.trim();
+        std::fs::remove_file(dir.join("lost.txt")).unwrap();
+        for entry in [
+            format!("120000,{},link.svg", svg.trim()),
+            format!("160000,{base},sub.png"),
+            format!("160000,{},gone.png", "1".repeat(40)),
+            format!("100644,{lost},lost.txt"),
+        ] {
+            git_ok(&repo, &["update-index", "--add", "--cacheinfo", &entry]).await;
+        }
+        git_ok(&repo, &["commit", "-qm", "links"]).await;
+        let links = git_ok(&repo, &["rev-parse", "HEAD"])
+            .await
+            .trim()
+            .to_string();
+        let object = dir.join(".git/objects").join(&lost[..2]).join(&lost[2..]);
+        let mut permissions = std::fs::metadata(&object).unwrap().permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        permissions.set_readonly(false);
+        std::fs::set_permissions(&object, permissions).unwrap();
+        std::fs::remove_file(&object).unwrap();
+        let encode = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
+        let file = |name: &str| encode(&std::fs::read(dir.join(name)).unwrap());
+        for probe_size in [None, Some(true)] {
+            let read = |rev: &str, path: &str| {
+                git_file_base64(repo.clone(), Some(rev.into()), path.into(), probe_size)
+            };
+            let probe = usize::from(probe_size == Some(true));
+            // Blobs read unchanged; only one opening like a listing or a log pays a type
+            // read.
+            for (path, bytes, types) in [
+                ("tree.txt", file("tree.txt"), 1),
+                ("commit.txt", file("commit.txt"), 1),
+                ("ok.png", encode(&png_fixture(1200, 630)), 0),
+                ("link.svg", file("icon.svg"), 0),
+            ] {
+                reset_preview_spawns();
+                let got = read(&links, path).await.unwrap();
+                let got = got.unwrap_or_else(|| panic!("{path} at {probe_size:?} is a blob"));
+                assert_eq!(got.base64, Some(bytes), "{path} at {probe_size:?}");
+                assert_preview_spawns(probe, 1, 0);
+                assert_eq!(type_spawns(), types, "{path}");
+            }
+            // A tree, or a gitlink whose commit is here: `git show` succeeds, and the
+            // listing or log it prints costs one type read.
+            for (rev, path) in [
+                (base.as_str(), "icon.png"),
+                (links.as_str(), "sub.png"),
+                (":0", "sub.png"),
+            ] {
+                reset_preview_spawns();
+                let got = read(rev, path)
+                    .await
+                    .unwrap_or_else(|e| panic!("{rev}:{path} at {probe_size:?}: {e:?}"));
+                assert!(got.is_none(), "{rev}:{path} at {probe_size:?}: {got:?}");
+                assert_preview_spawns(probe, 1, 0);
+                assert_eq!(type_spawns(), 1, "{rev}:{path}");
+            }
+            // A gitlink whose commit is absent and a blob whose object is gone both fail
+            // the read, an error as before; neither asks the type.
+            for (rev, path) in [
+                (links.as_str(), "gone.png"),
+                (":0", "gone.png"),
+                (links.as_str(), "lost.txt"),
+                (":0", "lost.txt"),
+            ] {
+                reset_preview_spawns();
+                let err = read(rev, path)
+                    .await
+                    .expect_err("a missing object is an error");
+                assert!(matches!(err, AppError::Git { .. }), "{rev}:{path}: {err:?}");
+                assert_preview_spawns(probe, 1 - probe, 0);
+                assert_eq!(type_spawns(), 0, "{rev}:{path}");
+            }
+            let file = read(&head, "icon.png").await.unwrap().unwrap();
+            assert_eq!(file.base64, Some(encode(&png_fixture(16, 16))));
+            let err = read("bogus", "icon.png").await.unwrap_err();
+            assert!(matches!(err, AppError::Git { .. }), "{err:?}");
+        }
+    }
+
+    /// A user's color config can't move the opening a tree's listing starts with:
+    /// `color.diff` outranks the runner's `color.ui=false` on a tree header.
+    #[tokio::test]
+    async fn preview_rev_reads_of_a_directory_ignore_color_and_pretty_config() {
+        use base64::Engine;
+        let (_tmp, dir, repo) = init_preview_repo().await;
+        std::fs::write(dir.join("tree.txt"), "tree 0123:x\n\na.txt\n").unwrap();
+        std::fs::write(dir.join("esc.txt"), b"\x1b[33mtree x\n").unwrap();
+        std::fs::create_dir(dir.join("icon.png")).unwrap();
+        std::fs::write(dir.join("icon.png").join("a.txt"), "a\n").unwrap();
+        let base = commit_all(&repo, "a directory").await;
+        let entry = format!("160000,{base},sub.png");
+        git_ok(&repo, &["update-index", "--add", "--cacheinfo", &entry]).await;
+        git_ok(&repo, &["commit", "-qm", "a submodule"]).await;
+        git_ok(&repo, &["branch", "tip", &base]).await;
+        for (key, value) in [
+            ("color.diff", "always"),
+            ("color.ui", "always"),
+            ("format.pretty", "oneline"),
+            ("log.decorate", "full"),
+        ] {
+            git_ok(&repo, &["config", key, value]).await;
+        }
+        let encode = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
+        for probe_size in [None, Some(true)] {
+            let read = |rev: &str, path: &str| {
+                git_file_base64(repo.clone(), Some(rev.into()), path.into(), probe_size)
+            };
+            let got = read(&base, "icon.png").await.unwrap();
+            assert!(got.is_none(), "{base}:icon.png at {probe_size:?}: {got:?}");
+            for name in ["tree.txt", "esc.txt", "ok.png"] {
+                let got = read("HEAD", name).await.unwrap();
+                let got = got.unwrap_or_else(|| panic!("{name} at {probe_size:?} is a blob"));
+                let bytes = std::fs::read(dir.join(name)).unwrap();
+                assert_eq!(got.base64, Some(encode(&bytes)), "{name} at {probe_size:?}");
+            }
+            // Accepted fallback: under format.pretty=oneline a submodule reads as its log.
+            let got = read("HEAD", "sub.png").await.unwrap().unwrap();
+            let shown = base64::engine::general_purpose::STANDARD
+                .decode(got.base64.unwrap())
+                .unwrap();
+            assert!(shown.starts_with(base.as_bytes()), "{shown:?}");
+        }
+    }
+
+    /// A valueless key under `[pretty]` kills any `git show` given an explicit
+    /// `--pretty`, so the read passes none and still reads a blob and a directory.
+    #[tokio::test]
+    async fn preview_rev_reads_survive_a_valueless_pretty_key() {
+        use base64::Engine;
+        let (_tmp, dir, repo) = init_preview_repo().await;
+        std::fs::create_dir(dir.join("icon.png")).unwrap();
+        std::fs::write(dir.join("icon.png").join("a.txt"), "a\n").unwrap();
+        let base = commit_all(&repo, "a directory").await;
+        // `git config` can't write a key with no value; git's own parser reads one.
+        let config = dir.join(".git").join("config");
+        let mut text = std::fs::read_to_string(&config).unwrap();
+        text.push_str("[pretty]\n\tunused\n");
+        std::fs::write(&config, text).unwrap();
+        let encode = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
+        for probe_size in [None, Some(true)] {
+            let read = |rev: &str, path: &str| {
+                git_file_base64(repo.clone(), Some(rev.into()), path.into(), probe_size)
+            };
+            let got = read("HEAD", "ok.png")
+                .await
+                .unwrap_or_else(|e| panic!("ok.png at {probe_size:?}: {e:?}"))
+                .expect("a blob");
+            assert_eq!(got.base64, Some(encode(&png_fixture(1200, 630))));
+            let got = read(&base, "icon.png")
+                .await
+                .unwrap_or_else(|e| panic!("icon.png at {probe_size:?}: {e:?}"));
+            assert!(got.is_none(), "icon.png at {probe_size:?}: {got:?}");
+        }
+    }
+
+    /// A tree past the byte cap is still a directory: the probe's size is any
+    /// object's, so it must not refuse the path as a too-large file.
+    #[tokio::test]
+    async fn preview_size_probe_answers_none_for_a_directory_past_the_cap() {
+        let (_tmp, _dir, repo) = init_preview_repo().await;
+        let blob = git_ok(&repo, &["rev-parse", "HEAD:icon.svg"]).await;
+        let oid = (0..blob.trim().len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&blob.trim()[i..i + 2], 16).unwrap())
+            .collect::<Vec<u8>>();
+        // Fixed-width names in ascending order, as a tree object requires.
+        let mut tree = Vec::new();
+        let mut entries = 0usize;
+        while tree.len() <= IMAGE_MAX_BYTES {
+            tree.extend_from_slice(format!("100644 {entries:07}\0").as_bytes());
+            tree.extend_from_slice(&oid);
+            entries += 1;
+        }
+        let big = crate::git::runner::run_git_raw_input_bytes(
+            Some(&repo),
+            &["hash-object", "-t", "tree", "-w", "--stdin"],
+            Some(&tree),
+            TEST_GIT_HANG_GUARD,
+        )
+        .await
+        .unwrap()
+        .exit_verdict()
+        .unwrap()
+        .stdout_lossy();
+        let root = run_git_input(
+            Some(&repo),
+            &["mktree"],
+            Some(&format!("040000 tree {}\tbig.png\n", big.trim())),
+            TEST_GIT_HANG_GUARD,
+        )
+        .await
+        .unwrap()
+        .stdout_lossy();
+        let commit = git_ok(&repo, &["commit-tree", root.trim(), "-m", "big tree"]).await;
+        let size = git_ok(
+            &repo,
+            &["cat-file", "-s", &format!("{}:big.png", commit.trim())],
+        )
+        .await;
+        assert!(size.trim().parse::<u64>().unwrap() > IMAGE_MAX_BYTES as u64);
+        for probe_size in [None, Some(true)] {
+            reset_preview_spawns();
+            let got = git_file_base64(
+                repo.clone(),
+                Some(commit.trim().into()),
+                "big.png".into(),
+                probe_size,
+            )
+            .await
+            .unwrap();
+            assert!(got.is_none(), "at {probe_size:?}: {got:?}");
+            let probe = usize::from(probe_size == Some(true));
+            assert_preview_spawns(probe, 1 - probe, 0);
+            assert_eq!(type_spawns(), 1);
+        }
+    }
+
+    #[cfg(any(windows, unix))]
+    fn preview_directory_link(link: &std::path::Path, target: &std::path::Path) {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(target, link).unwrap();
+        #[cfg(windows)]
+        crate::test_junction::make_junction(link, target);
+    }
+
+    #[cfg(any(windows, unix))]
+    #[tokio::test]
+    async fn preview_worktree_refuses_linked_ancestors_including_huge_targets() {
+        let (_tmp, dir, repo) = init_preview_repo().await;
+        let outside = tempfile::tempdir().unwrap();
+        let sentinel = png_fixture(11, 13);
+        std::fs::write(outside.path().join("ok.png"), &sentinel).unwrap();
+        std::fs::write(outside.path().join("huge.png"), &sentinel).unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(outside.path().join("huge.png"))
+            .unwrap()
+            .set_len(IMAGE_MAX_BYTES as u64 + 1)
+            .unwrap();
+        preview_directory_link(&dir.join("linked"), outside.path());
+        std::fs::create_dir(dir.join("local")).unwrap();
+        for name in ["ok.png", "huge.png"] {
+            std::fs::write(dir.join("local").join(name), png_fixture(16, 16)).unwrap();
+            assert_preview_refused(&repo, &format!("linked/{name}"), &sentinel, DISCARD_LINKED)
+                .await;
+            assert_preview_bytes(&repo, &format!("local/{name}"), &png_fixture(16, 16)).await;
+        }
+        #[cfg(windows)]
+        std::fs::remove_dir(dir.join("linked")).unwrap();
+        #[cfg(unix)]
+        std::fs::remove_file(dir.join("linked")).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn preview_worktree_refuses_leaf_symlinks_before_target_size_checks() {
+        let (_tmp, dir, repo) = init_preview_repo().await;
+        let outside = tempfile::tempdir().unwrap();
+        let sentinel = png_fixture(11, 13);
+        for (name, huge) in [("leaf.png", false), ("huge.png", true)] {
+            let target = outside.path().join(name);
+            std::fs::write(&target, &sentinel).unwrap();
+            if huge {
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(&target)
+                    .unwrap()
+                    .set_len(IMAGE_MAX_BYTES as u64 + 1)
+                    .unwrap();
+            }
+            std::os::unix::fs::symlink(&target, dir.join(name)).unwrap();
+            assert_preview_refused(&repo, name, &sentinel, DISCARD_LINKED).await;
+            std::fs::remove_file(dir.join(name)).unwrap();
+            std::fs::write(dir.join(name), png_fixture(16, 16)).unwrap();
+            assert_preview_bytes(&repo, name, &png_fixture(16, 16)).await;
+        }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn preview_worktree_io_failure_is_an_error_and_reads_recover() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let (_tmp, dir, repo) = init_preview_repo().await;
+        let locked = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(dir.join("ok.png"))
+            .unwrap();
+        let err = git_file_base64(repo.clone(), None, "ok.png".into(), None)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, AppError::Io(_)), "{err:?}");
+        drop(locked);
+        assert_preview_bytes(&repo, "ok.png", &png_fixture(1200, 630)).await;
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn preview_windows_aliases_and_git_dir_are_refused_but_verbatim_files_read() {
+        let (_tmp, dir, repo) = init_preview_repo().await;
+        let outside = tempfile::tempdir().unwrap();
+        let sentinel = png_fixture(11, 13);
+        std::fs::write(outside.path().join("x.png"), &sentinel).unwrap();
+        preview_directory_link(&dir.join("a"), outside.path());
+        assert_preview_refused(&repo, "a./x.png", &sentinel, "dot or space").await;
+        std::fs::remove_dir(dir.join("a")).unwrap();
+        std::fs::create_dir(dir.join("a")).unwrap();
+        std::fs::write(dir.join("a/x.png"), png_fixture(16, 16)).unwrap();
+        assert_preview_bytes(&repo, "a/x.png", &png_fixture(16, 16)).await;
+
+        let shell = "x.{0AFACED1-E828-11D1-9187-B532F1E9575D}";
+        std::fs::create_dir(dir.join(shell)).unwrap();
+        std::fs::write(dir.join(shell).join("f.png"), &sentinel).unwrap();
+        assert_preview_refused(&repo, &format!("{shell}/f.png"), &sentinel, "shell link").await;
+        std::fs::create_dir(dir.join("x")).unwrap();
+        std::fs::write(dir.join("x/f.png"), png_fixture(16, 16)).unwrap();
+        assert_preview_bytes(&repo, "x/f.png", &png_fixture(16, 16)).await;
+
+        assert_preview_refused(&repo, ".git/config", &sentinel, ".git folder").await;
+        std::fs::create_dir(dir.join("git")).unwrap();
+        std::fs::write(dir.join("git/config"), png_fixture(16, 16)).unwrap();
+        assert_preview_bytes(&repo, "git/config", &png_fixture(16, 16)).await;
+
+        let reserved = crate::fsops::verbatim_path(&dir.join("nul.png")).unwrap();
+        std::fs::write(&reserved, png_fixture(16, 16)).unwrap();
+        assert_preview_bytes(&repo, "nul.png", &png_fixture(16, 16)).await;
+        std::fs::remove_file(reserved).unwrap();
+    }
+
     /// The frontend reads `base64`/`mime`/`tooLarge` off this record — `rename_all` is a
     /// rename trap the repo has been bitten by, so the wire shape is pinned.
     #[test]
     fn file_bytes_serializes_to_the_pinned_wire_shape() {
+        let value =
+            serde_json::to_value(finish_preview(PreviewRead::TooLarge(23)).unwrap().unwrap())
+                .unwrap();
+        assert!(value.get("too_large").is_none());
         assert_eq!(
             serde_json::to_value(FileBytes {
                 base64: Some("AAAA".into()),
                 mime: Some("image/png".into()),
                 too_large: false,
+                size: Some(3),
             })
             .unwrap(),
-            serde_json::json!({ "base64": "AAAA", "mime": "image/png", "tooLarge": false })
+            serde_json::json!({ "base64": "AAAA", "mime": "image/png", "tooLarge": false, "size": 3 })
         );
         assert_eq!(
             serde_json::to_value(FileBytes {
                 base64: None,
                 mime: None,
                 too_large: true,
+                size: None,
             })
             .unwrap(),
-            serde_json::json!({ "base64": null, "mime": null, "tooLarge": true })
+            serde_json::json!({ "base64": null, "mime": null, "tooLarge": true, "size": null })
         );
+    }
+
+    #[test]
+    fn overflowing_reads_report_the_producers_size_never_the_buffer_length() {
+        for size in [None, Some(IMAGE_MAX_BYTES as u64 + 9)] {
+            let result = finish_preview(PreviewRead::Bytes(vec![0; IMAGE_MAX_BYTES + 1], size))
+                .unwrap()
+                .unwrap();
+            assert!(result.too_large);
+            assert_eq!(result.size, size);
+        }
+        let complete = finish_preview(PreviewRead::Bytes(vec![0; 7], Some(4)))
+            .unwrap()
+            .unwrap();
+        assert!(!complete.too_large);
+        assert_eq!(complete.size, Some(7));
+    }
+
+    #[test]
+    fn a_worktree_read_past_the_cap_reports_an_unknown_size() {
+        let preview = |len: u64, content: Vec<u8>| {
+            let read = read_worktree_capped(len, || Ok(std::io::Cursor::new(content))).unwrap();
+            finish_preview(read).unwrap().unwrap()
+        };
+        let grown = preview(3, vec![0; IMAGE_MAX_BYTES + 1]);
+        assert!(grown.too_large);
+        assert_eq!(grown.size, None);
+        let stat = IMAGE_MAX_BYTES as u64 + 1;
+        let refused = preview(stat, Vec::new());
+        assert!(refused.too_large);
+        assert_eq!(refused.size, Some(stat));
+        let complete = preview(99, vec![0; 7]);
+        assert!(!complete.too_large);
+        assert_eq!(complete.size, Some(7));
     }
 
     /// A committed ASCII `file.txt` in a pinned-config repo, for the
@@ -3207,10 +4769,10 @@ mod tests {
     ) -> (tempfile::TempDir, std::path::PathBuf, String) {
         let (tmp, dir, repo) = init_line_stats_repo(prefix).await;
         std::fs::write(dir.join("file.txt"), "base line\n").unwrap();
-        run_git(Some(&repo), &["add", "-A"], DEFAULT_TIMEOUT)
+        run_git(Some(&repo), &["add", "-A"], TEST_GIT_HANG_GUARD)
             .await
             .unwrap();
-        run_git(Some(&repo), &["commit", "-qm", "base"], DEFAULT_TIMEOUT)
+        run_git(Some(&repo), &["commit", "-qm", "base"], TEST_GIT_HANG_GUARD)
             .await
             .unwrap();
         (tmp, dir, repo)
@@ -3222,14 +4784,14 @@ mod tests {
     async fn file_diff_flags_an_undecodable_staged_change() {
         let (_tmp, dir, repo) = init_undecodable_repo("gd-undecodable-staged-").await;
         std::fs::write(dir.join("file.txt"), b"base line\ncaf\xFC\n").unwrap();
-        run_git(Some(&repo), &["add", "--", "file.txt"], DEFAULT_TIMEOUT)
+        run_git(Some(&repo), &["add", "--", "file.txt"], TEST_GIT_HANG_GUARD)
             .await
             .unwrap();
-        let staged = git_diff_file(repo.clone(), "file.txt".into(), true, false)
+        let staged = git_diff_file(repo.clone(), "file.txt".into(), true, false, None)
             .await
             .unwrap();
         assert!(staged.undecodable);
-        let unstaged = git_diff_file(repo, "file.txt".into(), false, false)
+        let unstaged = git_diff_file(repo, "file.txt".into(), false, false, None)
             .await
             .unwrap();
         assert!(!unstaged.undecodable);
@@ -3239,18 +4801,18 @@ mod tests {
     async fn file_diff_flags_an_undecodable_unstaged_change() {
         let (_tmp, dir, repo) = init_undecodable_repo("gd-undecodable-unstaged-").await;
         std::fs::write(dir.join("file.txt"), "base line\nascii edit\n").unwrap();
-        let ascii = git_diff_file(repo.clone(), "file.txt".into(), false, false)
+        let ascii = git_diff_file(repo.clone(), "file.txt".into(), false, false, None)
             .await
             .unwrap();
         assert!(ascii.text.contains("+ascii edit"), "{}", ascii.text);
         assert!(!ascii.undecodable);
 
         std::fs::write(dir.join("file.txt"), b"base line\ncaf\xFC\n").unwrap();
-        let unstaged = git_diff_file(repo.clone(), "file.txt".into(), false, false)
+        let unstaged = git_diff_file(repo.clone(), "file.txt".into(), false, false, None)
             .await
             .unwrap();
         assert!(unstaged.undecodable);
-        let staged = git_diff_file(repo, "file.txt".into(), true, false)
+        let staged = git_diff_file(repo, "file.txt".into(), true, false, None)
             .await
             .unwrap();
         assert!(!staged.undecodable);
@@ -3262,11 +4824,11 @@ mod tests {
         let (_tmp, dir, repo) = init_undecodable_repo("gd-undecodable-untracked-").await;
         std::fs::write(dir.join("new.txt"), b"caf\xFC\n").unwrap();
         std::fs::write(dir.join("plain.txt"), "plain\n").unwrap();
-        let dirty = git_diff_file(repo.clone(), "new.txt".into(), false, true)
+        let dirty = git_diff_file(repo.clone(), "new.txt".into(), false, true, None)
             .await
             .unwrap();
         assert!(dirty.undecodable);
-        let plain = git_diff_file(repo, "plain.txt".into(), false, true)
+        let plain = git_diff_file(repo, "plain.txt".into(), false, true, None)
             .await
             .unwrap();
         assert!(plain.text.contains("+plain"), "{}", plain.text);
@@ -3279,7 +4841,7 @@ mod tests {
     async fn file_diff_real_replacement_char_is_not_undecodable() {
         let (_tmp, dir, repo) = init_undecodable_repo("gd-undecodable-fffd-").await;
         std::fs::write(dir.join("file.txt"), "base line\ncaf\u{FFFD}\n").unwrap();
-        let diff = git_diff_file(repo, "file.txt".into(), false, false)
+        let diff = git_diff_file(repo, "file.txt".into(), false, false, None)
             .await
             .unwrap();
         assert!(diff.text.contains('\u{FFFD}'), "{}", diff.text);
@@ -3296,7 +4858,7 @@ mod tests {
             .into_bytes();
         bytes.extend_from_slice(b"tail \xFC\n");
         std::fs::write(dir.join("big.txt"), &bytes).unwrap();
-        let diff = git_diff_file(repo.clone(), "big.txt".into(), false, true)
+        let diff = git_diff_file(repo.clone(), "big.txt".into(), false, true, None)
             .await
             .unwrap();
         assert!(diff.is_truncated);
@@ -3307,7 +4869,7 @@ mod tests {
         bytes.truncate(ascii_len);
         bytes.push(b'\n');
         std::fs::write(dir.join("big.txt"), &bytes).unwrap();
-        let ascii = git_diff_file(repo, "big.txt".into(), false, true)
+        let ascii = git_diff_file(repo, "big.txt".into(), false, true, None)
             .await
             .unwrap();
         assert!(ascii.is_truncated);
@@ -3477,9 +5039,9 @@ mod tests {
 
     const TEN: &str = "l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10\n";
 
-    /// A repo pinned for rename tests: the test runner sets only GIT_CONFIG_NOSYSTEM,
-    /// so a global `diff.renames` would otherwise decide what pairs (quoting and diff
-    /// prefixes are pinned by the git runner itself).
+    /// A repo with `diff.renames` pinned for rename tests, so no config file outside it
+    /// decides what pairs (quoting and diff prefixes are pinned by the git runner
+    /// itself).
     async fn rename_repo(prefix: &str) -> (tempfile::TempDir, std::path::PathBuf, String) {
         let (tmp, dir, repo) = init_line_stats_repo(prefix).await;
         for (key, value) in [("diff.renames", "true"), ("commit.gpgSign", "false")] {
@@ -3489,7 +5051,7 @@ mod tests {
     }
 
     async fn git_ok(repo: &str, args: &[&str]) -> String {
-        run_git(Some(repo), args, DEFAULT_TIMEOUT)
+        run_git(Some(repo), args, TEST_GIT_HANG_GUARD)
             .await
             .unwrap()
             .stdout_lossy()
@@ -3505,7 +5067,7 @@ mod tests {
     }
 
     async fn commit_diff(repo: &str, sha: &str, path: &str) -> FileDiff {
-        crate::git::history::git_commit_file_diff(repo.into(), sha.into(), path.into())
+        crate::git::history::git_commit_file_diff(repo.into(), sha.into(), path.into(), None)
             .await
             .unwrap()
     }
@@ -3781,6 +5343,7 @@ mod tests {
                 "trunk".into(),
                 "feat".into(),
                 p.into(),
+                None,
             )
         };
 
@@ -3815,12 +5378,12 @@ mod tests {
         std::fs::write(dir.join("b.txt"), format!("{TEN}unstaged\n")).unwrap();
         std::fs::write(dir.join("u.txt"), "untracked\n").unwrap();
 
-        let staged = git_diff_file(repo.clone(), "b.txt".into(), true, false)
+        let staged = git_diff_file(repo.clone(), "b.txt".into(), true, false, None)
             .await
             .unwrap();
         assert_pure_rename(&staged, "a.txt", "b.txt");
         assert!(!staged.undecodable);
-        let add = git_diff_file(repo.clone(), "n.txt".into(), true, false)
+        let add = git_diff_file(repo.clone(), "n.txt".into(), true, false, None)
             .await
             .unwrap();
         let single = git_ok(
@@ -3836,7 +5399,7 @@ mod tests {
         )
         .await;
         assert_eq!((add.text, add.old_path), (single, None));
-        let unstaged = git_diff_file(repo.clone(), "b.txt".into(), false, false)
+        let unstaged = git_diff_file(repo.clone(), "b.txt".into(), false, false, None)
             .await
             .unwrap();
         let single = git_ok(
@@ -3852,7 +5415,7 @@ mod tests {
         .await;
         assert!(unstaged.text.contains("+unstaged"), "{}", unstaged.text);
         assert_eq!((unstaged.text, unstaged.old_path), (single, None));
-        let untracked = git_diff_file(repo.clone(), "u.txt".into(), false, true)
+        let untracked = git_diff_file(repo.clone(), "u.txt".into(), false, true, None)
             .await
             .unwrap();
         let raw = run_git_raw(
@@ -3865,7 +5428,7 @@ mod tests {
                 "/dev/null",
                 "u.txt",
             ],
-            DEFAULT_TIMEOUT,
+            TEST_GIT_HANG_GUARD,
         )
         .await
         .unwrap()
@@ -3906,11 +5469,11 @@ mod tests {
         commit_all(&repo, "turn 1").await;
         std::fs::write(dir.join("new.txt"), "agent wrote\n").unwrap();
 
-        let d = git_session_file_diff(repo.clone(), "b.txt".into(), base.clone())
+        let d = git_session_file_diff(repo.clone(), "b.txt".into(), base.clone(), None)
             .await
             .unwrap();
         assert_pure_rename(&d, "a.txt", "b.txt");
-        let untracked = git_session_file_diff(repo.clone(), "new.txt".into(), base)
+        let untracked = git_session_file_diff(repo.clone(), "new.txt".into(), base, None)
             .await
             .unwrap();
         let raw = run_git_raw(
@@ -3923,7 +5486,7 @@ mod tests {
                 "/dev/null",
                 "new.txt",
             ],
-            DEFAULT_TIMEOUT,
+            TEST_GIT_HANG_GUARD,
         )
         .await
         .unwrap()
@@ -3932,7 +5495,7 @@ mod tests {
     }
 
     async fn stash_diff(repo: &str, path: &str) -> FileDiff {
-        crate::git::ops::git_stash_file_diff(repo.into(), 0, path.into())
+        crate::git::ops::git_stash_file_diff(repo.into(), 0, path.into(), None)
             .await
             .unwrap()
     }
@@ -4006,7 +5569,7 @@ mod tests {
         git_ok(repo, &["mv", old, new]).await;
         std::fs::write(dir.join(new), edit).unwrap();
         git_ok(repo, &["add", "-A"]).await;
-        let d = git_diff_file(repo.into(), new.into(), true, false)
+        let d = git_diff_file(repo.into(), new.into(), true, false, None)
             .await
             .unwrap();
         assert_eq!(d.old_path.as_deref(), Some(old), "{}", d.text);
@@ -4025,7 +5588,7 @@ mod tests {
                 "-",
             ],
             Some(patch),
-            DEFAULT_TIMEOUT,
+            TEST_GIT_HANG_GUARD,
         )
         .await
         .unwrap();
@@ -4054,7 +5617,7 @@ mod tests {
         let names = git_ok(&repo, &["diff", "--no-ext-diff", "--name-status", "-z"]).await;
         assert!(names.starts_with('R'), "premise: git pairs it\n{names:?}");
 
-        let d = git_diff_file(repo.clone(), "b.txt".into(), false, false)
+        let d = git_diff_file(repo.clone(), "b.txt".into(), false, false, None)
             .await
             .unwrap();
         assert_eq!(d.old_path, None, "{}", d.text);
@@ -4064,7 +5627,7 @@ mod tests {
             Some(&repo),
             &["apply", "--whitespace=nowarn", "--recount", "--cached", "-"],
             Some(&patch),
-            DEFAULT_TIMEOUT,
+            TEST_GIT_HANG_GUARD,
         )
         .await
         .unwrap();
@@ -4096,7 +5659,7 @@ mod tests {
         // Negative control: the same reverse patch under the diff's own rename header
         // undoes the rename itself.
         git_ok(&repo, &["add", "-A"]).await;
-        let d = git_diff_file(repo.clone(), "b.txt".into(), true, false)
+        let d = git_diff_file(repo.clone(), "b.txt".into(), true, false, None)
             .await
             .unwrap();
         let patch = build_partial_patch(&d.text, &[sel(Side::Old, 2), sel(Side::New, 2)], true);
@@ -4135,7 +5698,7 @@ mod tests {
         std::fs::write(dir.join("b.sh"), TEN.replace("l5\n", "l5 EDIT\n")).unwrap();
         git_ok(&repo, &["add", "-A"]).await;
         git_ok(&repo, &["update-index", "--chmod=+x", "b.sh"]).await;
-        let d = git_diff_file(repo.clone(), "b.sh".into(), true, false)
+        let d = git_diff_file(repo.clone(), "b.sh".into(), true, false, None)
             .await
             .unwrap();
         assert_paired(&d, "a.sh", "b.sh");
@@ -4203,5 +5766,223 @@ mod tests {
             "{files:?}"
         );
         assert_eq!(git_ok(&repo, &["show", &format!(":{quoted}")]).await, TEN);
+    }
+
+    const WS_BASE: &str = "fn main() {\nbody();\n}\n";
+    const WS_EDIT: &str = "fn main() {\n    body();\n}\n";
+
+    fn has_hunk(text: &str) -> bool {
+        text.lines().any(|l| l.starts_with("@@"))
+    }
+
+    #[test]
+    fn with_ignore_whitespace_appends_the_flag_only_when_on() {
+        let content = ["diff", "--no-ext-diff", "--no-color"];
+        assert_eq!(with_ignore_whitespace(&content, None), content);
+        assert_eq!(with_ignore_whitespace(&content, Some(false)), content);
+        assert_eq!(
+            with_ignore_whitespace(&content, Some(true)),
+            ["diff", "--no-ext-diff", "--no-color", "-w"]
+        );
+    }
+
+    #[tokio::test]
+    async fn file_diff_ignore_whitespace_empties_a_whitespace_only_edit() {
+        let (_tmp, dir, repo) = rename_repo("gd-ws-unstaged-").await;
+        std::fs::write(dir.join("f.rs"), WS_BASE).unwrap();
+        commit_all(&repo, "base").await;
+        std::fs::write(dir.join("f.rs"), WS_EDIT).unwrap();
+        for flag in [None, Some(false)] {
+            let d = git_diff_file(repo.clone(), "f.rs".into(), false, false, flag)
+                .await
+                .unwrap();
+            assert!(has_hunk(&d.text), "{flag:?}: {}", d.text);
+        }
+        let hidden = git_diff_file(repo, "f.rs".into(), false, false, Some(true))
+            .await
+            .unwrap();
+        assert_eq!(hidden.text, "");
+    }
+
+    #[tokio::test]
+    async fn file_diff_ignore_whitespace_keeps_only_the_real_hunk() {
+        let (_tmp, dir, repo) = rename_repo("gd-ws-mixed-").await;
+        let lines: Vec<String> = (1..=20).map(|n| format!("l{n}")).collect();
+        std::fs::write(dir.join("f.txt"), lines.join("\n") + "\n").unwrap();
+        commit_all(&repo, "base").await;
+        let mut edited = lines.clone();
+        edited[1] = "  l2".into();
+        edited[17] = "real change".into();
+        std::fs::write(dir.join("f.txt"), edited.join("\n") + "\n").unwrap();
+        let plain = git_diff_file(repo.clone(), "f.txt".into(), false, false, None)
+            .await
+            .unwrap();
+        assert_eq!(plain.text.matches("\n@@ ").count(), 2, "{}", plain.text);
+        let hidden = git_diff_file(repo, "f.txt".into(), false, false, Some(true))
+            .await
+            .unwrap();
+        assert_eq!(hidden.text.matches("\n@@ ").count(), 1, "{}", hidden.text);
+        assert!(hidden.text.contains("+real change"), "{}", hidden.text);
+        assert!(!hidden.text.contains("+  l2"), "{}", hidden.text);
+    }
+
+    #[tokio::test]
+    async fn file_diff_ignore_whitespace_keeps_a_staged_rename_header() {
+        let (_tmp, dir, repo) = rename_repo("gd-ws-rename-").await;
+        std::fs::write(dir.join("a.txt"), TEN).unwrap();
+        commit_all(&repo, "base").await;
+        git_ok(&repo, &["mv", "a.txt", "b.txt"]).await;
+        std::fs::write(dir.join("b.txt"), TEN.replace("l5\n", "  l5\n")).unwrap();
+        git_ok(&repo, &["add", "-A"]).await;
+        let d = git_diff_file(repo, "b.txt".into(), true, false, Some(true))
+            .await
+            .unwrap();
+        assert_eq!(d.old_path.as_deref(), Some("a.txt"));
+        assert!(d.text.contains("rename from"), "{}", d.text);
+        assert!(!has_hunk(&d.text), "{}", d.text);
+    }
+
+    #[tokio::test]
+    async fn file_diff_ignore_whitespace_leaves_an_untracked_add_alone() {
+        let (_tmp, dir, repo) = rename_repo("gd-ws-untracked-").await;
+        std::fs::write(dir.join("u.txt"), "x\n  y\n\n").unwrap();
+        let plain = git_diff_file(repo.clone(), "u.txt".into(), false, true, None)
+            .await
+            .unwrap();
+        let hidden = git_diff_file(repo, "u.txt".into(), false, true, Some(true))
+            .await
+            .unwrap();
+        assert!(plain.text.contains("new file mode"), "{}", plain.text);
+        assert_eq!(hidden.text, plain.text);
+    }
+
+    #[tokio::test]
+    async fn session_file_diff_ignore_whitespace_empties_a_tracked_edit() {
+        let (_tmp, dir, repo) = rename_repo("gd-ws-session-").await;
+        std::fs::write(dir.join("f.rs"), WS_BASE).unwrap();
+        let base = commit_all(&repo, "base").await;
+        std::fs::write(dir.join("f.rs"), WS_EDIT).unwrap();
+        let plain = git_session_file_diff(repo.clone(), "f.rs".into(), base.clone(), None)
+            .await
+            .unwrap();
+        assert!(has_hunk(&plain.text), "{}", plain.text);
+        let hidden = git_session_file_diff(repo, "f.rs".into(), base, Some(true))
+            .await
+            .unwrap();
+        assert_eq!(hidden.text, "");
+    }
+
+    #[tokio::test]
+    async fn commit_and_branch_file_diffs_ignore_whitespace() {
+        let (_tmp, dir, repo) = rename_repo("gd-ws-commit-").await;
+        std::fs::write(dir.join("f.rs"), WS_BASE).unwrap();
+        commit_all(&repo, "base").await;
+        git_ok(&repo, &["branch", "trunk"]).await;
+        git_ok(&repo, &["checkout", "-q", "-b", "feat"]).await;
+        std::fs::write(dir.join("f.rs"), WS_EDIT).unwrap();
+        let sha = commit_all(&repo, "indent").await;
+        for (flag, shown) in [(None, true), (Some(false), true), (Some(true), false)] {
+            let commit = crate::git::history::git_commit_file_diff(
+                repo.clone(),
+                sha.clone(),
+                "f.rs".into(),
+                flag,
+            )
+            .await
+            .unwrap();
+            assert_eq!(has_hunk(&commit.text), shown, "{flag:?}: {}", commit.text);
+            let branch = crate::git::compare::git_branch_file_diff(
+                repo.clone(),
+                "trunk".into(),
+                "feat".into(),
+                "f.rs".into(),
+                flag,
+            )
+            .await
+            .unwrap();
+            assert_eq!(has_hunk(&branch.text), shown, "{flag:?}: {}", branch.text);
+        }
+    }
+
+    /// A whitespace-only tracked change `-w` empties must not fall back to the
+    /// untracked parent, which lacks the path and would show it deleted.
+    #[tokio::test]
+    async fn stash_file_diff_ignore_whitespace_never_shows_a_tracked_path_deleted() {
+        let (_tmp, dir, repo) = rename_repo("gd-ws-stash-").await;
+        std::fs::write(dir.join("f.rs"), WS_BASE).unwrap();
+        commit_all(&repo, "base").await;
+        std::fs::write(dir.join("f.rs"), WS_EDIT).unwrap();
+        std::fs::write(dir.join("u.txt"), "untracked\n").unwrap();
+        git_ok(&repo, &["stash", "push", "-q", "--include-untracked"]).await;
+        let read = |path: &'static str, flag: Option<bool>| {
+            crate::git::ops::git_stash_file_diff(repo.clone(), 0, path.into(), flag)
+        };
+
+        let hidden = read("f.rs", Some(true)).await.unwrap();
+        assert_eq!(hidden.text, "");
+        let plain = read("f.rs", None).await.unwrap();
+        assert!(has_hunk(&plain.text), "{}", plain.text);
+        let untracked = read("u.txt", Some(true)).await.unwrap();
+        assert!(
+            untracked.text.contains("new file mode"),
+            "{}",
+            untracked.text
+        );
+        assert!(untracked.text.contains("+untracked"), "{}", untracked.text);
+
+        let sha = git_ok(&repo, &["rev-parse", "stash@{0}"])
+            .await
+            .trim()
+            .to_string();
+        let by_sha = crate::git::ops::git_orphaned_stash_file_diff(
+            repo.clone(),
+            sha,
+            "f.rs".into(),
+            Some(true),
+        )
+        .await
+        .unwrap();
+        assert_eq!(by_sha.text, hidden.text);
+        assert!(
+            !by_sha.text.contains("deleted file mode"),
+            "{}",
+            by_sha.text
+        );
+    }
+
+    #[tokio::test]
+    async fn stash_file_diff_ignore_whitespace_without_an_untracked_parent() {
+        let (_tmp, dir, repo) = rename_repo("gd-ws-stash-plain-").await;
+        std::fs::write(dir.join("f.rs"), WS_BASE).unwrap();
+        commit_all(&repo, "base").await;
+        std::fs::write(dir.join("f.rs"), WS_EDIT).unwrap();
+        git_ok(&repo, &["stash", "push", "-q"]).await;
+        let read = |path: &'static str| {
+            crate::git::ops::git_stash_file_diff(repo.clone(), 0, path.into(), Some(true))
+        };
+
+        let hidden = read("f.rs").await.unwrap();
+        assert_eq!(hidden.text, "");
+        assert!(!hidden.text.contains("deleted file mode"));
+        assert!(!hidden.text.lines().any(|l| l.starts_with('-')));
+    }
+
+    #[tokio::test]
+    async fn stash_file_diff_ignore_whitespace_of_a_path_in_no_parent_is_empty() {
+        let (_tmp, dir, repo) = rename_repo("gd-ws-stash-none-").await;
+        std::fs::write(dir.join("f.rs"), WS_BASE).unwrap();
+        commit_all(&repo, "base").await;
+        std::fs::write(dir.join("f.rs"), WS_EDIT).unwrap();
+        git_ok(&repo, &["stash", "push", "-q"]).await;
+
+        let none = crate::git::ops::git_stash_file_diff(
+            repo.clone(),
+            0,
+            "nowhere.txt".into(),
+            Some(true),
+        )
+        .await
+        .unwrap();
+        assert_eq!(none.text, "");
     }
 }

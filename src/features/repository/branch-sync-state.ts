@@ -6,8 +6,10 @@
 /** Whether a push of this branch runs with publish (-u) semantics.
  *  `setUpstream` covers the one route that publishes a TRACKED branch by
  *  explicit retrack (the mismatch menu's publish item). Drives ROUTING and the
- *  "Published …" toasts, not the confirm. KEEP IN STEP with the backend's
- *  publish arm (`build_push_args`, git/remote.rs) and push-writes.ts's twin. */
+ *  publish confirm's gate; success toasts claim outcomes through pushOutcome /
+ *  pushSuccessCopy, never this flag alone. KEEP IN STEP with the backend's
+ *  publish arm (`build_push_args`, git/remote.rs) and the twin predicate
+ *  branchPushLabel inlines (push-writes.ts). */
 export function willPublish(b: {
   upstream: string | null;
   upstreamGone: boolean;
@@ -39,13 +41,10 @@ export function remoteHasBranch(
   return list?.some((r) => r.remote === remote && r.name === branch);
 }
 
-// The create decision is out of reach by design for: narrow or remapped fetch
-// refspecs and a git without the %(push) atoms (no destination git resolves), a
-// push remote with its own push refspecs or a mirror one (git's bare push runs
-// as configured, and git refuses an explicit refspec to a mirror), several
-// pushurls (the first is named; the push goes to all), force pushes (their own
-// confirm), and presence, which is remote-tracking refs as of the last fetch. It
-// claims a create only from facts git reports, with no network read.
+// The push-destination contract and its out-of-contract classes live on
+// `resolve_push_target` (git/remote.rs). This file claims a create only from
+// facts git reports (remote-tracking refs as of the last fetch), with no network
+// read.
 
 /** The bare-push create decision. A resolved destination that the remote is
  *  not known to have → true (ask); known present → false; an UNRESOLVED
@@ -60,6 +59,71 @@ export function pushWouldCreate(dest: {
 }): boolean | undefined {
   if (dest.pushRemote == null || dest.pushBranch == null) return undefined;
   return dest.presence !== true;
+}
+
+/** What a branch push did, decided BEFORE the push from last-fetch presence:
+ *  the push IPC reports no created-vs-updated signal. */
+export type PushOutcome =
+  | "created"
+  | "updated-and-tracking"
+  | "pushed"
+  | "unknown";
+
+/** `willPublish`: the push can create or retrack on the destination. `create`:
+ *  the route's willCreateOnRemote/pushWouldCreate result; undefined = presence
+ *  never read. `presence`: the presenceUnderUrls value that create decision
+ *  read; a create decided from undefined presence may NOT claim "created". */
+export function pushOutcome(o: {
+  willPublish: boolean;
+  create: boolean | undefined;
+  presence: boolean | undefined;
+}): PushOutcome {
+  if (!o.willPublish) return "pushed";
+  if (o.create === false) return "updated-and-tracking";
+  if (o.create === true && o.presence === false) return "created";
+  return "unknown";
+}
+
+/** The success toast for a branch push; null for "pushed" (the surface keeps
+ *  its own behavior). `away` is landedIn(repo).away read AFTER the await.
+ *  `remoteBranch` only when the destination name differs from `branch`.
+ *  `tracks`: whether this push sets or keeps tracking (false only on the bare
+ *  push, which sets no upstream); it gates the unknown row's description. */
+export function pushSuccessCopy(o: {
+  outcome: PushOutcome;
+  branch: string;
+  remote: string;
+  remoteBranch?: string;
+  tracks: boolean;
+  away: string;
+}): { title: string; description?: string } | null {
+  const { branch, remote, away } = o;
+  const tracking = `${branch} now tracks ${remote}/${branch}.`;
+  switch (o.outcome) {
+    case "pushed":
+      return null;
+    case "created":
+      return {
+        title:
+          o.remoteBranch === undefined
+            ? `Published ${branch} to ${remote}${away}`
+            : `Published ${branch} to ${remote} as ${o.remoteBranch}${away}`,
+      };
+    case "updated-and-tracking":
+      return {
+        title: `Pushed ${branch} to ${remote}/${branch}${away}`,
+        description: tracking,
+      };
+    case "unknown":
+      return o.tracks
+        ? {
+            title: `Pushed ${branch} to ${remote}${away}`,
+            description: tracking,
+          }
+        : {
+            title: `Pushed ${branch} to ${remote}/${o.remoteBranch ?? branch}${away}`,
+          };
+  }
 }
 
 const DEFAULT_PORTS: Readonly<Record<string, string>> = {
@@ -242,6 +306,56 @@ export function destinationSlug(
   slugOf: (url: string) => string | null,
 ): string | null {
   return url !== null && forgeShapedUrl(url) ? slugOf(url) : null;
+}
+
+/** The lowercased host of a forge-shaped URL (see {@link forgeShapedUrl}),
+ *  without user or port; a bracketed IPv6 literal keeps its brackets, as Rust
+ *  `remote_host` spells it. Null for anything it can't read. */
+export function forgeUrlHost(url: string): string | null {
+  const u = url.trim();
+  if (!forgeShapedUrl(u)) return null;
+  // An http(s) authority ends at the first `/`, `?` or `#`, an ssh one at `/`,
+  // an scp one at the first `:`, as Rust `split_remote_url` cuts them; the user
+  // part ends at the last `@`. An scp `@[` before the first `/` reads null here.
+  const scheme = /^(?:https?:\/\/([^/?#]*)|ssh:\/\/([^/]*))/i.exec(u);
+  if (!scheme && u.split("/")[0].includes("@[")) return null;
+  const span = scheme ? (scheme[1] ?? scheme[2]) : u.slice(0, u.indexOf(":"));
+  const authority = span.slice(span.lastIndexOf("@") + 1);
+  const host = authority.startsWith("[")
+    ? /^\[[^\]/]+\]/.exec(authority)?.[0]
+    : authority.split(":")[0];
+  return host ? host.toLowerCase() : null;
+}
+
+/** Whether publishing `branch` to the remote behind `pushUrl` updates the fork
+ *  pull request `match` describes (its head repository and head branch) rather
+ *  than creating a separate copy: then the fork guard has nothing to warn about.
+ *  Host and slug compare case-insensitively; a null or unparsable URL, or an
+ *  empty `headRepoHost`, answers false, so the guard shows. */
+export function publishUpdatesForkPr(
+  match: {
+    headRepoOwner: string;
+    headRepoName: string;
+    headRefName: string;
+    headRepoHost: string;
+  },
+  pushUrl: string | null,
+  branch: string,
+  slugOf: (url: string) => string | null,
+): boolean {
+  if (branch !== match.headRefName) return false;
+  const slug = destinationSlug(pushUrl, slugOf);
+  if (slug === null || pushUrl === null) return false;
+  const host = forgeUrlHost(pushUrl);
+  // Typed required, but a wire match from a backend that doesn't fill it yet
+  // arrives without it: anything but a non-empty string is not exempt.
+  const headHost: unknown = match.headRepoHost;
+  if (typeof headHost !== "string" || headHost === "") return false;
+  if (host === null || host !== headHost.toLowerCase()) return false;
+  return (
+    slug.toLowerCase() ===
+    `${match.headRepoOwner}/${match.headRepoName}`.toLowerCase()
+  );
 }
 
 /** One run of prompt text; `mono` marks a ref, remote or slug. */

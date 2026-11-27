@@ -96,7 +96,7 @@
   --destructive-tint: oklch(0.577 0.245 27.325 / 10%);
   --destructive-tint-hover: oklch(0.577 0.245 27.325 / 20%);
   --success: oklch(0.55 0.13 150);
-  --warning: oklch(0.62 0.13 65);
+  --warning: oklch(0.52 0.118 62);
   --info: oklch(0.52 0.16 250);
   --merged: oklch(0.53 0.2 300);
   --border: oklch(0.922 0 0);
@@ -272,6 +272,25 @@
   max-height: 10rem;
   overflow-y: auto;
   overflow-wrap: anywhere;
+}
+
+/* The close button's hover and focus in app tokens: sonner's own rules paint
+   its neutral grays in both themes. The toaster and theme attributes outrank
+   sonner's hover selectors, whichever stylesheet loads last. */
+[data-sonner-toaster][data-sonner-theme]
+  .cn-toast[data-sonner-toast][data-styled="true"]
+  [data-close-button]:hover {
+  background: var(--accent);
+  border-color: var(--border);
+  color: var(--accent-foreground);
+}
+
+[data-sonner-toaster][data-sonner-theme]
+  .cn-toast[data-sonner-toast][data-styled="true"]
+  [data-close-button]:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 1px;
+  box-shadow: none;
 }
 
 /* Toasts lift above a docked action bar (src/lib/toast-clearance.ts) by moving
